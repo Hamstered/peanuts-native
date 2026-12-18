@@ -71,13 +71,30 @@ jobs:
         with:
           packages: "platform-tools platforms;android-36 build-tools;36.0.0 ndk;28.2.13676358 cmake;3.22.1"
 
+      - name: Build on-device packer stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          PACK_WORK="${RUNNER_TEMP}/nx-pack-work"
+          mkdir -p "${PACK_WORK}"
+          chmod +x packer/android/build.sh
+          head -n 60 packer/android/build.sh
+          bash packer/android/build.sh "${PACK_WORK}"
+          STAGE_DIR=$(find "${PACK_WORK}" -maxdepth 3 -type d -name "stage" | head -n 1)
+          if [ -z "${STAGE_DIR}" ]; then
+            echo "stage directory not found in ${PACK_WORK}"
+            find "${PACK_WORK}" -maxdepth 3
+            exit 1
+          fi
+          echo "NX_PACK_STAGE=${STAGE_DIR}" >> "${GITHUB_ENV}"
+
       - name: Build APK
         shell: bash
         run: |
           set -euo pipefail
           cd app
           chmod +x ./gradlew
-          ./gradlew assembleRelease --stacktrace || ./gradlew assembleDebug --stacktrace
+          ./gradlew assembleRelease "-PnxPackStage=${NX_PACK_STAGE}" --stacktrace || ./gradlew assembleDebug "-PnxPackStage=${NX_PACK_STAGE}" --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
