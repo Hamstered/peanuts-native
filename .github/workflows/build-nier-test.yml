@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - name: Checkout dev branch
         uses: actions/checkout@v4
@@ -103,43 +103,24 @@ jobs:
 
           echo "NX_PACK_STAGE=${PACK_WORK}/stage" >> "${GITHUB_ENV}"
 
-      - name: Configure Maven Central mirror
-        shell: bash
-        run: |
-          mkdir -p "${HOME}/.gradle/init.d"
-          cat > "${HOME}/.gradle/init.d/central-mirror.gradle" <<'EOF'
-          def host = "maven-central.storage-download.googleapis" + ".com"
-          def mirrorUrl = "https://${host}/maven2"
-          gradle.beforeSettings { settings ->
-            settings.pluginManagement.repositories {
-              maven { url = uri(mirrorUrl) }
-              google()
-              gradlePluginPortal()
-            }
-            settings.dependencyResolutionManagement.repositories {
-              maven { url = uri(mirrorUrl) }
-              google()
-            }
-          }
-          EOF
-
-      - name: Build single Release APK
+      - name: Build APK for all games (generic host, remote kits)
         shell: bash
         run: |
           set -euo pipefail
           cd app
           chmod +x ./gradlew
-          TASKS=$(./gradlew tasks --all --max-workers=2 "-PnxPackStage=${NX_PACK_STAGE}" \
-            | awk '/^assemble[A-Za-z0-9_]*Release[[:space:]]/ {print $1}')
-          echo "Available Release assemble tasks:"
-          echo "${TASKS}"
-          TARGET=$(echo "${TASKS}" | grep -viE "Test|Bundle" | head -n 1)
-          echo "Building single task: ${TARGET}"
-          ./gradlew "${TARGET}" --max-workers=2 "-PnxPackStage=${NX_PACK_STAGE}" --stacktrace
+          printf "sdk.dir=%s\n" "${ANDROID_HOME}" > local.properties
+          ./gradlew \
+            "-PnxPackStage=${NX_PACK_STAGE}" \
+            -PnxApp=peanuts \
+            -PnxAppId=niertest \
+            -PnxGenericHost=true \
+            -PnxKits=remote \
+            apk --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: peanuts-native-nier-test-apk
-          path: "app/build/outputs/apk/**/*.apk"
+          path: "app/out/*.apk"
           if-no-files-found: error
