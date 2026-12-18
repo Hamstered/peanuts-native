@@ -60,6 +60,15 @@ jobs:
           set -euo pipefail
           python3 scripts/tables.py get
 
+      - name: Install zsh
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y zsh
+
+      - name: Set up .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -75,18 +84,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/28.2.13676358"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME}" >> "${GITHUB_ENV}"
           PACK_WORK="${RUNNER_TEMP}/nx-pack-work"
           mkdir -p "${PACK_WORK}"
-          chmod +x packer/android/build.sh
-          head -n 60 packer/android/build.sh
-          bash packer/android/build.sh "${PACK_WORK}"
-          STAGE_DIR=$(find "${PACK_WORK}" -maxdepth 3 -type d -name "stage" | head -n 1)
-          if [ -z "${STAGE_DIR}" ]; then
-            echo "stage directory not found in ${PACK_WORK}"
-            find "${PACK_WORK}" -maxdepth 3
-            exit 1
-          fi
-          echo "NX_PACK_STAGE=${STAGE_DIR}" >> "${GITHUB_ENV}"
+          zsh packer/android/build.sh "${PACK_WORK}" all
+          echo "NX_PACK_STAGE=${PACK_WORK}/stage" >> "${GITHUB_ENV}"
 
       - name: Build APK
         shell: bash
