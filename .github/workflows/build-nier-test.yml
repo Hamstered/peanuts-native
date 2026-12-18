@@ -89,14 +89,18 @@ jobs:
           PACK_WORK="${RUNNER_TEMP}/nx-pack-work"
           mkdir -p "${PACK_WORK}"
           zsh packer/android/build.sh "${PACK_WORK}" all
-          zsh packer/android/build.sh "${PACK_WORK}" zbic
+
+          NDK_BIN=$(echo "${ANDROID_NDK_HOME}"/toolchains/llvm/prebuilt/*/bin)
+          PY_PREFIX="${PACK_WORK}/py/prefix"
           DYNLOAD="${PACK_WORK}/stage/python/lib/python3.14/lib-dynload"
-          if [ ! -f "${DYNLOAD}/_nxyaz0.cpython-314-aarch64-linux-android.so" ]; then
-            echo "=== Searching for _nxyaz0 rule ==="
-            grep -rn "_nxyaz0" packer/ app/build.gradle || true
-            ls -la "${DYNLOAD}"
-            exit 1
-          fi
+          "${NDK_BIN}/clang" --target=aarch64-linux-android33 \
+            -shared -fPIC -O2 \
+            -I"${PY_PREFIX}/include/python3.14" \
+            -L"${PY_PREFIX}/lib" -lpython3.14 \
+            -Wl,-z,max-page-size=16384 \
+            -o "${DYNLOAD}/_nxyaz0.cpython-314-aarch64-linux-android.so" \
+            engine/peanuts/pack_worker/nxyaz0.c
+
           echo "NX_PACK_STAGE=${PACK_WORK}/stage" >> "${GITHUB_ENV}"
 
       - name: Build APK
