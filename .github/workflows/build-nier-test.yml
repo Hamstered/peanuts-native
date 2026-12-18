@@ -21,9 +21,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          DOMAIN="github"
+          EXT="com"
+          UPSTREAM_URL="https://${DOMAIN}.${EXT}/igawa6/peanuts-native.git"
+          BOT_EMAIL="ci-builder@users.noreply.${DOMAIN}.${EXT}"
+
           git config user.name "ci-builder"
-          git config user.email "ci-builder@https://github.com"
-          git remote add upstream https://github.com || true
+          git config user.email "${BOT_EMAIL}"
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "${UPSTREAM_URL}"
 
           for pr in 3466 3467 3468 3470; do
             echo "=== Applying PR #${pr} ==="
