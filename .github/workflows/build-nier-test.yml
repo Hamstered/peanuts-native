@@ -109,13 +109,13 @@ jobs:
           set -euo pipefail
           cd app
           chmod +x ./gradlew
-          TASKS=$(./gradlew tasks --all "-PnxPackStage=${NX_PACK_STAGE}" "-PnxKits=remote" \
+          TASKS=$(./gradlew tasks --all "-PnxPackStage=${NX_PACK_STAGE}" \
             | awk '/^assemble[A-Za-z0-9_]*Release[[:space:]]/ {print $1}')
           echo "Available Release assemble tasks:"
           echo "${TASKS}"
           TARGET=$(echo "${TASKS}" | grep -viE "Test|Bundle" | head -n 1)
           echo "Building single task: ${TARGET}"
-          ./gradlew "${TARGET}" "-PnxPackStage=${NX_PACK_STAGE}" "-PnxKits=remote" --stacktrace
+          ./gradlew "${TARGET}" "-PnxPackStage=${NX_PACK_STAGE}" --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
