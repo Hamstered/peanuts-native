@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - name: Checkout dev branch
         uses: actions/checkout@v4
@@ -103,17 +103,23 @@ jobs:
 
           echo "NX_PACK_STAGE=${PACK_WORK}/stage" >> "${GITHUB_ENV}"
 
-      - name: Build APK
+      - name: Build single Release APK
         shell: bash
         run: |
           set -euo pipefail
           cd app
           chmod +x ./gradlew
-          ./gradlew assembleRelease "-PnxPackStage=${NX_PACK_STAGE}" --stacktrace || ./gradlew assembleDebug "-PnxPackStage=${NX_PACK_STAGE}" --stacktrace
+          TASKS=$(./gradlew tasks --all "-PnxPackStage=${NX_PACK_STAGE}" "-PnxKits=remote" \
+            | awk '/^assemble[A-Za-z0-9_]*Release[[:space:]]/ {print $1}')
+          echo "Available Release assemble tasks:"
+          echo "${TASKS}"
+          TARGET=$(echo "${TASKS}" | grep -viE "Test|Bundle" | head -n 1)
+          echo "Building single task: ${TARGET}"
+          ./gradlew "${TARGET}" "-PnxPackStage=${NX_PACK_STAGE}" "-PnxKits=remote" --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: peanuts-native-nier-test-apk
-          path: "**/*.apk"
+          path: "app/build/outputs/apk/**/*.apk"
           if-no-files-found: error
