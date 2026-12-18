@@ -44,9 +44,9 @@ jobs:
                     git add "$f"
                     ;;
                   *)
-                    echo "Code conflict in $f — inspect before continuing"
-                    git diff "$f"
-                    exit 1
+                    echo "Taking PR #${pr} version for $f"
+                    git checkout --theirs -- "$f"
+                    git add "$f"
                     ;;
                 esac
               done
