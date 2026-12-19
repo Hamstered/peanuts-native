@@ -54,6 +54,12 @@ jobs:
             fi
           done
 
+      - name: Update Vulkan shader chain header for PR 3467
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 engine/gfx/tools/vk_android_build.py --header
+
       - name: Fetch large tables
         shell: bash
         run: |
