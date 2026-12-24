@@ -182,7 +182,7 @@ jobs:
 
       - name: Inspect APK size and contents
         run: |
-          set -euo pipefail
+          set -eu
           ls -lh app/out/*.apk
           APK="$(ls -1 app/out/*.apk | head -n 1)"
           echo "=== Largest entries in $APK ==="
