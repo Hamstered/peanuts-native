@@ -182,14 +182,9 @@ jobs:
 
       - name: Inspect APK size and contents
         run: |
-          set -eu
           ls -lh app/out/*.apk
           APK="$(ls -1 app/out/*.apk | head -n 1)"
-          echo "=== Largest entries in $APK ==="
-          unzip -l "$APK" | sort -k1 -n -r | head -n 25
-          echo "=== Native libraries ==="
           unzip -l "$APK" | grep 'lib/arm64-v8a/' || true
-          # Copy with commit SHA and app_id in the filename for easy identification.
           SHORT_SHA="$(git rev-parse --short=9 HEAD)"
           OUT_NAME="peanuts-test-${SHORT_SHA}.apk"
           cp "$APK" "$RUNNER_TEMP/${OUT_NAME}"
