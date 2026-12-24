@@ -8,6 +8,9 @@
 name: build-test-apk
 
 on:
+  push:
+    branches:
+      - dev-custom-3467-3468
   workflow_dispatch:
     inputs:
       ref:
@@ -38,7 +41,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-test-apk-${{ github.ref }}-${{ inputs.ref }}-${{ inputs.app_id }}
+  group: build-test-apk-${{ github.ref }}-${{ inputs.ref || github.sha }}-${{ inputs.app_id || 'peanutstest' }}
   cancel-in-progress: true
 
 defaults:
@@ -60,7 +63,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -122,7 +125,7 @@ jobs:
 
       - name: Fetch large game tables (scripts/tables.py)
         env:
-          GAMES_INPUT: ${{ inputs.games }}
+          GAMES_INPUT: ${{ inputs.games || '' }}
         run: |
           set -euo pipefail
           if [ -n "$GAMES_INPUT" ]; then
@@ -153,9 +156,9 @@ jobs:
       - name: Build compact debug-signed APK
         working-directory: app
         env:
-          APP_ID: ${{ inputs.app_id }}
-          KITS_MODE: ${{ inputs.kits }}
-          GAMES_INPUT: ${{ inputs.games }}
+          APP_ID: ${{ inputs.app_id || 'peanutstest' }}
+          KITS_MODE: ${{ inputs.kits || 'remote' }}
+          GAMES_INPUT: ${{ inputs.games || '' }}
         run: |
           set -euo pipefail
           STAGE="$RUNNER_TEMP/stage-work/stage"
