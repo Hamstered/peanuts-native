@@ -707,9 +707,17 @@ static void *pe_main(void *arg) {
     return NULL;
 }
 // The effects the part about to end takes with it (NULL: none): out of g_post, with the marker that keeps the rest behind them
+// With 2 an event on its own goes with its part too, and the part ends at most DM_VK_PART_EFFECTS_DRAWS draws after it (chunk_check). XCOM 2 records a timestamp and an event at the
+// start of each frame, and its render thread polls the event (main+0xe34230) before it goes on with the next frame: it waited for the whole frame's GPU work, 24-26 fps in heavy scenes
+static int g_pe_arm; static uint64_t g_pe_d0;   // (replay thread) an event waits for its part's end, since draw g_pe_d0
+static int pe_find(int *s) {   // how many effects the part in progress takes, from *s on
+    *s = g_npost ? vka_parteff_skip(&g_post[0].kind, &g_post[0].type, sizeof *g_post, g_npost, NVN_COUNTER_TYPE_TIMESTAMP, NVN_COUNTER_TYPE_TIMESTAMP_TOP) : 0;
+    if (*s >= g_npost || g_ncarry || g_pe_th < 0) return 0;
+    if (VKA_ENV("DM_VK_PART_EFFECTS", DM_GAME_PART_EFFECTS) >= 2 && !vka_tex_wb_pending()) return vka_parteff_take_events(&g_post[*s].kind, sizeof *g_post, g_npost - *s);
+    return vka_parteff_take(&g_post[*s].kind, sizeof *g_post, g_npost - *s);
+}
 static pop *pe_part(int *n, uint64_t *seq, VkFence *fence) {
-    int s = g_npost ? vka_parteff_skip(&g_post[0].kind, &g_post[0].type, sizeof *g_post, g_npost, NVN_COUNTER_TYPE_TIMESTAMP, NVN_COUNTER_TYPE_TIMESTAMP_TOP) : 0;
-    int k = s < g_npost && !g_ncarry && g_pe_th >= 0 ? vka_parteff_take(&g_post[s].kind, sizeof *g_post, g_npost - s) : 0;
+    int s, k = pe_find(&s);
     if (!k) return NULL;
     if (!g_pe_th) {
         pthread_t th; g_pe_th = pthread_create(&th, NULL, pe_main, NULL) ? -1 : 1;
@@ -779,9 +787,9 @@ static void chunk(void) {
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
         if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_slot[k].x[g_nx])) { g_slot[k].x[g_nx] = VK_NULL_HANDLE; g_nx = NCHUNK; return; }
     }
-    VkCommandBuffer next = g_slot[k].x[g_nx++];
+    VkCommandBuffer next = g_slot[k].x[g_nx++]; g_pe_arm = 0;
     pop *eo = NULL; int en = 0; uint64_t es = 0; VkFence ef = VK_NULL_HANDLE;
-    if (VKA_ENV("DM_VK_PART_EFFECTS", 0) && (eo = pe_part(&en, &es, &ef))) {   // what the game may read once it sees such an event is visible to it
+    if (VKA_ENV("DM_VK_PART_EFFECTS", DM_GAME_PART_EFFECTS) && (eo = pe_part(&en, &es, &ef))) {   // what the game may read once it sees such an event is visible to it
         VkMemoryBarrier hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
         vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
     }
@@ -820,6 +828,10 @@ static inline void chunk_check(void) {
         } else ob = 1;
     }
     if (!g_cb || g_nx >= NCHUNK) return;   // no part left: chunk() would do nothing and leave the draw count, so every later draw would end its pass
+    if (g_pe_arm && g_stat_draws - g_pe_d0 >= (uint64_t)VKA_ENV("DM_VK_PART_EFFECTS_DRAWS", 48) && vka_rp_split_ok(&S.rt, S.has_rt)) {   // the event waits no longer (Part effects)
+        int s; g_pe_arm = 0;
+        if (pe_find(&s)) { vka_rp_end(); chunk(); return; }
+    }
     uint64_t in = g_stat_draws - g_chunk_d0;
     if (g_chunk_draws > 0 && in >= (uint64_t)g_chunk_draws && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); return; }
     int cp = VKA_ENV("DM_VK_CHUNK_PASS", VKA_CHUNK_PASS_DEFAULT);   // the default above
@@ -876,7 +888,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     if (g_cb && g_stat_draws > g_sub_draws0) { int vka_floor_tail_add(void); tail = vka_floor_tail_add(); post((pop){3, 0, (uint32_t)tail, 0, g_job_frame_set ? g_job_frame : g_frame}); }   // the frame's span at the end of this submission with draws (post_run)
     if (g_cb) { vka_rp_end(); oq_flush(); }   // close pass and post submission-end query flush before snapshotting g_post
     pop *ops = g_npost ? malloc((size_t)g_npost * sizeof *ops) : NULL; if (ops) memcpy(ops, g_post, (size_t)g_npost * sizeof *ops);
-    int n = g_npost; g_npost = 0;
+    int n = g_npost; g_npost = 0; g_pe_arm = 0;
     ops = carry_take(fence, signal, ops, &n);
     if (signal) g_sig_last = signal;   // (Part effects: every later part waits for it, and it is posted below in every case)
     if (!g_cb) { if (signal) vka_fence_cpu(signal, ops, n, post_run); else free(ops); return fence; }
@@ -2098,6 +2110,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
             else if (depth < 16) { g_xret[g_nxret++] = p + h.size; int pk = exec((const uint8_t *)(uintptr_t)t, depth + 1); g_nxret--; if (pk) return 1; } else VRED_ONCE("command lists nested deeper than 16");
             break; }
         case OP_SIGNAL_EVENT: { uint64_t val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4); post((pop){1, m, v, 0, val});
+            if (!g_pe_arm && g_cb && VKA_ENV("DM_VK_PART_EFFECTS", DM_GAME_PART_EFFECTS) >= 2) { g_pe_arm = 1; g_pe_d0 = g_stat_draws; }
             vka_event_replayed((volatile uint32_t *)(uintptr_t)val, m, v); break; }
         case OP_WAIT_EVENT: case OP_WAIT_SYNC:
             if (g_pk && !vka_wait_pass(h.op, a, p)) {

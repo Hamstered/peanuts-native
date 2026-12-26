@@ -24,6 +24,18 @@ static inline int vka_parteff_take(const int *kind, size_t stride, int n) {
     return any ? take : 0;
 }
 
+// The same with an event on its own taken too (DM_VK_PART_EFFECTS=2): every effect at the front of the list up to the next timestamp or other effect that waits for the
+// submission, in the game's order. For a submission none of whose copies back into guest storage waits for its end (vka_tex_wb_pending): such an event may stand for one
+static inline int vka_parteff_take_events(const int *kind, size_t stride, int n) {
+    int take = 0, any = 0;
+    for (; take < n; take++) {
+        int k = *(const int *)((const char *)kind + stride * (size_t)take);
+        if (k == VKA_PE_REPORT || k == VKA_PE_QUERIES || k == VKA_PE_EVENT) any = 1;
+        else if (k != VKA_PE_AFTER) break;
+    }
+    return any ? take : 0;
+}
+
 // The timestamp reports at the front of the list, which vka_parteff_take's effects may pass (it starts behind them). Unreal Engine 3 records one at the start of each frame, before its
 // occlusion queries (BioShock Infinite), and it would keep every part from taking them. They stay with the submission, whose completion gives their time. A game that takes a later
 // query's event as the sign that such a timestamp is written would read the one before it. ts, ts_top: the two types that are timestamps; another counter's report is not passed
