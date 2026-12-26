@@ -66,6 +66,13 @@ int main(void) {
     PART("CRRE", "", "CRRE");                 // only timestamps are passed
     PART("TATRRE", "", "TATRRE");
 
+    #define EVENTS(want, ...) do { op o_[] = {__VA_ARGS__}; assert(vka_parteff_take_events(&o_[0].kind, sizeof o_[0], (int)(sizeof o_ / sizeof o_[0])) == (want)); } while (0)
+    EVENTS(1, {1});                           // DM_VK_PART_EFFECTS=2: an event on its own goes with its part
+    EVENTS(4, {1}, {5}, {5}, {1});            // and what follows it, in order
+    EVENTS(1, {1}, {2}, {1}, {5});            // XCOM 2 behind its first timestamp: the frame's event alone
+    EVENTS(3, {5}, {5}, {1}, {2}, {1});       // never past a timestamp in between
+    EVENTS(2, {7}, {1}, {3}, {1}); EVENTS(0, {2}, {1}); EVENTS(0, {3}); EVENTS(0, {7});
+
     signal(SIGALRM, too_long); alarm(60);
     pthread_t t; assert(!pthread_create(&t, NULL, parts, NULL));
     long full = 0, waits = 0;
