@@ -1727,9 +1727,9 @@ static int csa_find(uint16_t binding, uint16_t elem, VkImageView *v, VkFormat *f
     return 0;
 }
 
-enum { SC_MAX = 256 };
+enum { SC_MAX = 256, SC_WAYS = 2048, SC_MASK = SC_WAYS - 1, SC_PROBE = 4 };
 typedef struct {
-    uint64_t gen;
+    uint64_t gen, sig;
     const vka_shader *sh;
     uint64_t s_ubo, s_ssbo, s_tex, s_push;
     int tex_base, samp_base, tex_first, samp_first;
@@ -1738,34 +1738,32 @@ typedef struct {
     vka_gmem_gen_t mgen;
     int nr, pool, has_rw_img, walked, writes_ok, nw;
     vka_res r[SC_MAX];
-    VkWriteDescriptorSet w[SC_MAX];
     VkDescriptorBufferInfo bi[SC_MAX];
     VkDescriptorImageInfo ii[SC_MAX];
     VkBufferView bv[SC_MAX];
     uint64_t ad[SC_MAX];
     uint8_t dim[SC_MAX];
+    uint8_t kind[SC_MAX];
 } stage_cache_t;
-enum { SC_WAYS = 2048, SC_MASK = SC_WAYS - 1, SC_PROBE = 16 };
 static stage_cache_t g_sc[VKA_NSTAGE][SC_WAYS];
-static uint16_t g_sc_rr[VKA_NSTAGE];
+static uint8_t g_sc_rr[VKA_NSTAGE];
 static uint64_t g_sc_gen = 1, g_sc_walk_hit, g_sc_walk_miss, g_sc_write_hit, g_sc_write_miss;
 static void sc_reset(void) { if (!++g_sc_gen) { memset(g_sc, 0, sizeof g_sc); g_sc_gen = 1; } }
 static int sc_enabled(void) { return VKA_ENV("DM_VK_STAGE_DESC_CACHE", 1) != 0; }
-static uint32_t sc_hash_sh(const vka_shader *sh) {
+static inline uint32_t sc_hash_sh(const vka_shader *sh) {
     uint64_t h = (uintptr_t)sh * 0x9e3779b97f4a7c15ull;
     return (uint32_t)(h >> 53) & SC_MASK;
 }
-static uint32_t sc_hash_res(const vka_shader *sh, const vka_res *r, int n) {
-    uint64_t h = (uintptr_t)sh * 0x9e3779b97f4a7c15ull;
+static inline uint64_t sc_sig_res(const vka_shader *sh, const vka_res *r, int n) {
+    uint64_t h = (uintptr_t)sh * 0x9e3779b97f4a7c15ull ^ (uint64_t)(uint32_t)n;
     for (int i = 0; i < n; i++) {
-        if (r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG)
-            h = (h ^ ((uint64_t)(uint32_t)r[i].tid << 16) ^ (uint32_t)r[i].sid) * 0xbf58476d1ce4e5b9ull;
-        else
-            h = (h ^ ((uint64_t)r[i].binding << 8) ^ r[i].what) * 0x94d049bb133111ebull;
+        uint64_t v = ((uint64_t)r[i].what << 56) | ((uint64_t)r[i].desc << 48) | ((uint64_t)r[i].binding << 32) |
+                     ((uint64_t)(uint32_t)r[i].tid ^ ((uint64_t)(uint32_t)r[i].sid << 16));
+        h = (h ^ v) * 0xbf58476d1ce4e5b9ull;
     }
-    return (uint32_t)(h >> 53) & SC_MASK;
+    return h ? h : 1;
 }
-static stage_cache_t *sc_lookup(int st, const vka_shader *sh) {
+static inline stage_cache_t *sc_lookup_walk(int st, const vka_shader *sh) {
     if (st < 0 || st >= VKA_NSTAGE || !sh) return NULL;
     uint32_t b = sc_hash_sh(sh);
     for (int p = 0; p < SC_PROBE; p++) {
@@ -1774,33 +1772,15 @@ static stage_cache_t *sc_lookup(int st, const vka_shader *sh) {
     }
     return NULL;
 }
-static stage_cache_t *sc_alloc_at(int st, uint32_t b) {
+static inline stage_cache_t *sc_alloc_at(int st, uint32_t b) {
     for (int p = 0; p < SC_PROBE; p++) {
         stage_cache_t *sc = &g_sc[st][(b + p) & SC_MASK];
         if (sc->gen != g_sc_gen) return sc;
     }
-    uint16_t idx = g_sc_rr[st];
-    g_sc_rr[st] = (uint16_t)((idx + 1) & (SC_PROBE - 1));
+    uint8_t idx = g_sc_rr[st];
+    g_sc_rr[st] = (uint8_t)((idx + 1) & (SC_PROBE - 1));
     return &g_sc[st][(b + idx) & SC_MASK];
 }
-static stage_cache_t *sc_acquire(int st, const vka_shader *sh) {
-    stage_cache_t *sc = sc_lookup(st, sh);
-    if (sc) return sc;
-    if (st < 0 || st >= VKA_NSTAGE || !sh) return NULL;
-    return sc_alloc_at(st, sc_hash_sh(sh));
-}
-
-static int sh_has_ubo_ind(const vka_shader *s) {
-    if (!s || !s->e || !s->b) return 1;
-    for (unsigned i = 0; i < s->e->bind_count; i++) {
-        const dmsh_vk_bind *b = &s->b[i];
-        if (b->kind == DMSH_VK_KIND_TEX_UBO || b->kind == DMSH_VK_KIND_SAMP_UBO ||
-            b->kind == DMSH_VK_KIND_SBUF_UBO || b->kind == DMSH_VK_KIND_IMG_UBO ||
-            b->skind == DMSH_VK_KIND_SAMP_UBO || (b->flags & VKA_BF_TABPOOL)) return 1;
-    }
-    return 0;
-}
-
 static int sc_stage_cacheable(const vka_dstate *d, int st, const vka_shader *s, const vka_res *r, int nr) {
     if (st == 5 || nr <= 0 || nr > SC_MAX || UB.q.n || g_rtl_pass || tex_peek_any()) return 0;
     if (st == 1 && (s->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) return 0;
@@ -1813,27 +1793,33 @@ static int sc_stage_cacheable(const vka_dstate *d, int st, const vka_shader *s, 
     }
     return 1;
 }
-
-static int sc_emit_cached(const stage_cache_t *sc) {
-    if (g_w.n + (uint32_t)sc->nw > VKA_DESC_MAX) { VRED_ONCE("more than %d descriptors in one draw", (int)VKA_DESC_MAX); return 0; }
+static inline int sc_emit_cached(const stage_cache_t *sc) {
+    int n = sc->nw;
+    if (g_w.n + (uint32_t)n > VKA_DESC_MAX) { VRED_ONCE("more than %d descriptors in one draw", (int)VKA_DESC_MAX); return 0; }
     uint32_t base = g_w.n;
-    memcpy(&g_w.w[base], sc->w, (size_t)sc->nw * sizeof *sc->w);
-    memcpy(&g_w.bi[base], sc->bi, (size_t)sc->nw * sizeof *sc->bi);
-    memcpy(&g_w.ii[base], sc->ii, (size_t)sc->nw * sizeof *sc->ii);
-    memcpy(&g_w.bv[base], sc->bv, (size_t)sc->nw * sizeof *sc->bv);
-    memcpy(&g_w.ad[base], sc->ad, (size_t)sc->nw * sizeof *sc->ad);
-    memcpy(&g_w.dim[base], sc->dim, (size_t)sc->nw * sizeof *sc->dim);
-    for (int i = 0; i < sc->nw; i++) {
-        VkWriteDescriptorSet *w = &g_w.w[base + (uint32_t)i];
-        if (w->pBufferInfo) w->pBufferInfo = &g_w.bi[base + (uint32_t)i];
-        else if (w->pImageInfo) w->pImageInfo = &g_w.ii[base + (uint32_t)i];
-        else if (w->pTexelBufferView) w->pTexelBufferView = &g_w.bv[base + (uint32_t)i];
+    memcpy(&g_w.bi[base], sc->bi, (size_t)n * sizeof *sc->bi);
+    memcpy(&g_w.ii[base], sc->ii, (size_t)n * sizeof *sc->ii);
+    memcpy(&g_w.bv[base], sc->bv, (size_t)n * sizeof *sc->bv);
+    memcpy(&g_w.ad[base], sc->ad, (size_t)n * sizeof *sc->ad);
+    memcpy(&g_w.dim[base], sc->dim, (size_t)n * sizeof *sc->dim);
+    for (int i = 0; i < n; i++) {
+        uint32_t k = base + (uint32_t)i;
+        uint8_t kd = sc->kind[i];
+        g_w.w[k] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstBinding = sc->r[i].binding,
+            .dstArrayElement = sc->r[i].elem,
+            .descriptorCount = 1,
+            .descriptorType = (VkDescriptorType)sc->r[i].desc,
+            .pImageInfo = kd == 1 ? &g_w.ii[k] : NULL,
+            .pBufferInfo = kd == 0 ? &g_w.bi[k] : NULL,
+            .pTexelBufferView = kd == 2 ? &g_w.bv[k] : NULL
+        };
     }
-    g_w.n += (uint32_t)sc->nw;
+    g_w.n += (uint32_t)n;
     return 1;
 }
-
-static int sc_res_nonubo_same(const vka_res *a, const vka_res *b, int n, int *ubo_diff) {
+static inline int sc_res_nonubo_same(const vka_res *a, const vka_res *b, int n, int *ubo_diff) {
     int diff = 0;
     for (int i = 0; i < n; i++) {
         if (a[i].what != b[i].what || a[i].desc != b[i].desc || a[i].binding != b[i].binding ||
@@ -1848,7 +1834,6 @@ static int sc_res_nonubo_same(const vka_res *a, const vka_res *b, int n, int *ub
     *ubo_diff = diff;
     return 1;
 }
-
 static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const vka_res *r, int n, int pool, c0_at *c0) {
     int on = sc_enabled() && st >= 0 && st < VKA_NSTAGE && sh;
     uint32_t rw = R.on ? R.full_w : 0, rh = R.on ? R.full_h : 0;
@@ -1857,11 +1842,12 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
     stage_cache_t *sc = NULL;
     int can_cache = on && sc_stage_cacheable(d, st, sh, r, n);
     int ubo_diff = 0;
-    uint32_t h_idx = can_cache ? sc_hash_res(sh, r, n) : 0;
+    uint64_t sig = can_cache ? sc_sig_res(sh, r, n) : 0;
+    uint32_t h_idx = (uint32_t)(sig >> 53) & SC_MASK;
     if (can_cache) {
         for (int p = 0; p < SC_PROBE; p++) {
             stage_cache_t *cand = &g_sc[st][(h_idx + p) & SC_MASK];
-            if (cand->gen == g_sc_gen && cand->sh == sh && cand->writes_ok && cand->nr == n && cand->nw == n
+            if (cand->gen == g_sc_gen && cand->sig == sig && cand->writes_ok && cand->sh == sh && cand->nr == n && cand->nw == n
                 && cand->tex_base == d->b.tex_base && cand->samp_base == d->b.samp_base && cand->tex_first == d->b.tex_first && cand->samp_first == d->b.samp_first
                 && cand->base_instance == d->b.base_instance && cand->samples == d->b.samples
                 && cand->rsc == rsc && cand->rsc_w == rw && cand->rsc_h == rh && vka_gmem_gen_eq(cand->mgen, mg)
@@ -2029,21 +2015,24 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
         }
         g_w.n++;
     }
-    if (can_cache) {
+    if (can_cache && sc) {
         int nw = (int)(g_w.n - w_start);
         if (nw == n) {
             if (sc->gen != g_sc_gen || sc->sh != sh) sc->walked = 0;
-            sc->gen = g_sc_gen; sc->sh = sh; sc->nr = n; sc->nw = nw; sc->writes_ok = 1;
+            sc->gen = g_sc_gen; sc->sig = sig; sc->sh = sh; sc->nr = n; sc->nw = nw; sc->writes_ok = 1;
             sc->s_ubo = d->s_ubo[st]; sc->s_ssbo = d->s_ssbo[st]; sc->s_tex = d->s_tex[st]; sc->s_push = d->s_push;
             sc->tex_base = d->b.tex_base; sc->samp_base = d->b.samp_base; sc->tex_first = d->b.tex_first; sc->samp_first = d->b.samp_first;
-            sc->base_instance = d->b.base_instance; sc->samples = d->b.samples; sc->rsc = rsc; sc->rsc_w = rw; sc->rsc_h = rh; sc->mgen = vka_gmem_gen();
+            sc->base_instance = d->b.base_instance; sc->samples = d->b.samples; sc->rsc = rsc; sc->rsc_w = rw; sc->rsc_h = rh; sc->mgen = mg;
             memcpy(sc->r, r, (size_t)n * sizeof *r);
-            memcpy(sc->w, &g_w.w[w_start], (size_t)nw * sizeof *sc->w);
             memcpy(sc->bi, &g_w.bi[w_start], (size_t)nw * sizeof *sc->bi);
             memcpy(sc->ii, &g_w.ii[w_start], (size_t)nw * sizeof *sc->ii);
             memcpy(sc->bv, &g_w.bv[w_start], (size_t)nw * sizeof *sc->bv);
             memcpy(sc->ad, &g_w.ad[w_start], (size_t)nw * sizeof *sc->ad);
             memcpy(sc->dim, &g_w.dim[w_start], (size_t)nw * sizeof *sc->dim);
+            for (int i = 0; i < nw; i++) {
+                const VkWriteDescriptorSet *w = &g_w.w[w_start + (uint32_t)i];
+                sc->kind[i] = w->pBufferInfo ? 0 : w->pImageInfo ? 1 : 2;
+            }
         }
     } else if (sc && sc->gen == g_sc_gen && sc->sh == sh) {
         sc->writes_ok = 0;
@@ -2051,18 +2040,17 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
     if (st != 5) g_sc_write_miss++;
     return 1;
 }
-// Each stage's bindings, walked once a draw or dispatch (walk_all): the images first used are made from them (make_images), then set 0 is written from them (bind_sets)
 static struct { int n[VKA_NSTAGE], pool[VKA_NSTAGE], has_rw_img; stage_cache_t *cached[VKA_NSTAGE]; char why[VKA_NSTAGE][200]; vka_res r[VKA_NSTAGE][VKA_DESC_MAX]; } g_wk;
 static void walk_all(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE]) {
     uint64_t t0_ = g_prof ? cntvct() : 0;
     vka_texu_elem = VKA_ENV("DM_VK_TEXU_ELEM", 1);
     if (vka_rs_on()) memset(g_rsx, 0, sizeof g_rsx);
     g_wk.has_rw_img = 0;
-    int use_sc = sc_enabled();
+    int use_sc = sc_enabled() && !UB.q.n;
     vka_gmem_gen_t mg = vka_gmem_gen();
     for (int st = 0; st < VKA_NSTAGE; st++) {
         vka_shader *s = sh[st]; g_wk.n[st] = 0; g_wk.pool[st] = 0; g_wk.cached[st] = NULL; if (!s) continue;
-        stage_cache_t *sc = (use_sc && st != 5) ? sc_lookup(st, s) : NULL;
+        stage_cache_t *sc = (use_sc && st != 5) ? sc_lookup_walk(st, s) : NULL;
         if (sc && sc->walked
             && sc->s_ubo == d->s_ubo[st] && sc->s_ssbo == d->s_ssbo[st] && sc->s_tex == d->s_tex[st] && sc->s_push == d->s_push
             && sc->tex_base == d->b.tex_base && sc->samp_base == d->b.samp_base && sc->tex_first == d->b.tex_first && sc->samp_first == d->b.samp_first
@@ -2079,18 +2067,17 @@ static void walk_all(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE]) {
         for (int i = 0; i < g_wk.n[st]; i++)
             if (g_wk.r[st][i].what == VKA_R_IMG && (g_wk.r[st][i].flags & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC)) && g_wk.r[st][i].tid > 0) { rw_img = 1; break; }
         if (rw_img && !(st == 1 && d->rast_discard)) g_wk.has_rw_img = 1;
-        if (use_sc && st != 5 && g_wk.n[st] >= 0 && g_wk.n[st] <= SC_MAX && !sh_has_ubo_ind(s)) {
-            sc = sc_acquire(st, s);
+        if (use_sc && st != 5 && g_wk.n[st] >= 0 && g_wk.n[st] <= SC_MAX) {
+            uint64_t sig = sc_sig_res(s, g_wk.r[st], g_wk.n[st]);
+            sc = sc_alloc_at(st, sc_hash_sh(s));
             if (sc) {
-                sc->gen = g_sc_gen; sc->sh = s; sc->nr = g_wk.n[st]; sc->pool = g_wk.pool[st]; sc->has_rw_img = rw_img; sc->walked = 1;
+                sc->gen = g_sc_gen; sc->sig = sig; sc->sh = s; sc->nr = g_wk.n[st]; sc->pool = g_wk.pool[st]; sc->has_rw_img = rw_img; sc->walked = 1;
                 sc->writes_ok = 0;
                 sc->s_ubo = d->s_ubo[st]; sc->s_ssbo = d->s_ssbo[st]; sc->s_tex = d->s_tex[st]; sc->s_push = d->s_push;
                 sc->tex_base = d->b.tex_base; sc->samp_base = d->b.samp_base; sc->tex_first = d->b.tex_first; sc->samp_first = d->b.samp_first;
                 sc->base_instance = d->b.base_instance; sc->samples = d->b.samples; sc->mgen = mg;
                 if (g_wk.n[st] > 0) memcpy(sc->r, g_wk.r[st], (size_t)g_wk.n[st] * sizeof *sc->r);
             }
-        } else if (sc) {
-            sc->walked = 0;
         }
     }
     if (g_prof) g_ps[0] += cntvct() - t0_;
