@@ -1745,27 +1745,49 @@ typedef struct {
     uint64_t ad[SC_MAX];
     uint8_t dim[SC_MAX];
 } stage_cache_t;
-enum { SC_WAYS = 32 };
+enum { SC_WAYS = 2048, SC_MASK = SC_WAYS - 1, SC_PROBE = 16 };
 static stage_cache_t g_sc[VKA_NSTAGE][SC_WAYS];
-static uint8_t g_sc_rr[VKA_NSTAGE];
+static uint16_t g_sc_rr[VKA_NSTAGE];
 static uint64_t g_sc_gen = 1, g_sc_walk_hit, g_sc_walk_miss, g_sc_write_hit, g_sc_write_miss;
 static void sc_reset(void) { if (!++g_sc_gen) { memset(g_sc, 0, sizeof g_sc); g_sc_gen = 1; } }
 static int sc_enabled(void) { return VKA_ENV("DM_VK_STAGE_DESC_CACHE", 1) != 0; }
+static uint32_t sc_hash_sh(const vka_shader *sh) {
+    uint64_t h = (uintptr_t)sh * 0x9e3779b97f4a7c15ull;
+    return (uint32_t)(h >> 53) & SC_MASK;
+}
+static uint32_t sc_hash_res(const vka_shader *sh, const vka_res *r, int n) {
+    uint64_t h = (uintptr_t)sh * 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < n; i++) {
+        if (r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG)
+            h = (h ^ ((uint64_t)(uint32_t)r[i].tid << 16) ^ (uint32_t)r[i].sid) * 0xbf58476d1ce4e5b9ull;
+        else
+            h = (h ^ ((uint64_t)r[i].binding << 8) ^ r[i].what) * 0x94d049bb133111ebull;
+    }
+    return (uint32_t)(h >> 53) & SC_MASK;
+}
 static stage_cache_t *sc_lookup(int st, const vka_shader *sh) {
     if (st < 0 || st >= VKA_NSTAGE || !sh) return NULL;
-    for (int i = 0; i < SC_WAYS; i++)
-        if (g_sc[st][i].gen == g_sc_gen && g_sc[st][i].sh == sh) return &g_sc[st][i];
+    uint32_t b = sc_hash_sh(sh);
+    for (int p = 0; p < SC_PROBE; p++) {
+        stage_cache_t *sc = &g_sc[st][(b + p) & SC_MASK];
+        if (sc->gen == g_sc_gen && sc->sh == sh && sc->walked) return sc;
+    }
     return NULL;
+}
+static stage_cache_t *sc_alloc_at(int st, uint32_t b) {
+    for (int p = 0; p < SC_PROBE; p++) {
+        stage_cache_t *sc = &g_sc[st][(b + p) & SC_MASK];
+        if (sc->gen != g_sc_gen) return sc;
+    }
+    uint16_t idx = g_sc_rr[st];
+    g_sc_rr[st] = (uint16_t)((idx + 1) & (SC_PROBE - 1));
+    return &g_sc[st][(b + idx) & SC_MASK];
 }
 static stage_cache_t *sc_acquire(int st, const vka_shader *sh) {
     stage_cache_t *sc = sc_lookup(st, sh);
     if (sc) return sc;
     if (st < 0 || st >= VKA_NSTAGE || !sh) return NULL;
-    for (int i = 0; i < SC_WAYS; i++)
-        if (g_sc[st][i].gen != g_sc_gen) return &g_sc[st][i];
-    uint8_t idx = g_sc_rr[st];
-    g_sc_rr[st] = (uint8_t)((idx + 1) & (SC_WAYS - 1));
-    return &g_sc[st][idx];
+    return sc_alloc_at(st, sc_hash_sh(sh));
 }
 
 static int sh_has_ubo_ind(const vka_shader *s) {
@@ -1828,22 +1850,34 @@ static int sc_res_nonubo_same(const vka_res *a, const vka_res *b, int n, int *ub
 }
 
 static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const vka_res *r, int n, int pool, c0_at *c0) {
-    stage_cache_t *sc = sc_enabled() ? sc_acquire(st, sh) : NULL;
-    int can_cache = sc && sc_stage_cacheable(d, st, sh, r, n);
+    int on = sc_enabled() && st >= 0 && st < VKA_NSTAGE && sh;
     uint32_t rw = R.on ? R.full_w : 0, rh = R.on ? R.full_h : 0;
     int rsc = R.on ? R.rsc : 0;
+    vka_gmem_gen_t mg = vka_gmem_gen();
+    stage_cache_t *sc = NULL;
+    int can_cache = on && sc_stage_cacheable(d, st, sh, r, n);
     int ubo_diff = 0;
-    if (can_cache && sc->gen == g_sc_gen && sc->sh == sh && sc->writes_ok && sc->nr == n && sc->nw == n
-        && sc->tex_base == d->b.tex_base && sc->samp_base == d->b.samp_base && sc->tex_first == d->b.tex_first && sc->samp_first == d->b.samp_first
-        && sc->base_instance == d->b.base_instance && sc->samples == d->b.samples
-        && sc->s_ssbo == d->s_ssbo[st] && sc->s_tex == d->s_tex[st] && sc->s_push == d->s_push
-        && sc->rsc == rsc && sc->rsc_w == rw && sc->rsc_h == rh && vka_gmem_gen_eq(sc->mgen, vka_gmem_gen())
-        && sc_res_nonubo_same(sc->r, r, n, &ubo_diff)) {
+    uint32_t h_idx = can_cache ? sc_hash_res(sh, r, n) : 0;
+    if (can_cache) {
+        for (int p = 0; p < SC_PROBE; p++) {
+            stage_cache_t *cand = &g_sc[st][(h_idx + p) & SC_MASK];
+            if (cand->gen == g_sc_gen && cand->sh == sh && cand->writes_ok && cand->nr == n && cand->nw == n
+                && cand->tex_base == d->b.tex_base && cand->samp_base == d->b.samp_base && cand->tex_first == d->b.tex_first && cand->samp_first == d->b.samp_first
+                && cand->base_instance == d->b.base_instance && cand->samples == d->b.samples
+                && cand->rsc == rsc && cand->rsc_w == rw && cand->rsc_h == rh && vka_gmem_gen_eq(cand->mgen, mg)
+                && sc_res_nonubo_same(cand->r, r, n, &ubo_diff)) {
+                sc = cand;
+                break;
+            }
+        }
+    }
+    if (sc) {
         uint32_t base = g_w.n;
         if (!sc_emit_cached(sc)) return 0;
-        if (ubo_diff) {
+        int drv_changed = (sc->s_ssbo != d->s_ssbo[st] || sc->s_tex != d->s_tex[st] || sc->s_push != d->s_push);
+        if (ubo_diff || drv_changed) {
             for (int i = 0; i < n; i++) {
-                if (r[i].what == VKA_R_BUF && r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+                if (ubo_diff && r[i].what == VKA_R_BUF && r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
                     (sc->r[i].addr != r[i].addr || sc->r[i].size != r[i].size)) {
                     VkDescriptorBufferInfo *bi = &g_w.bi[base + (uint32_t)i];
                     if (!ubo_desc(r[i].addr, r[i].size, bi)) {
@@ -1853,12 +1887,18 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                     g_w.ad[base + (uint32_t)i] = r[i].addr;
                     sc->r[i].addr = r[i].addr; sc->r[i].size = r[i].size;
                     sc->bi[i] = *bi; sc->ad[i] = r[i].addr;
+                } else if (drv_changed && r[i].what == VKA_R_DRV) {
+                    VkDescriptorBufferInfo *bi = &g_w.bi[base + (uint32_t)i];
+                    if (!drv_seg(d, st, r[i].bank, pool, bi, st == 5 ? c0 : NULL)) return 0;
+                    sc->bi[i] = *bi;
                 }
             }
+            sc->s_ssbo = d->s_ssbo[st]; sc->s_tex = d->s_tex[st]; sc->s_push = d->s_push;
         }
         g_sc_write_hit++;
         return 1;
     }
+    if (can_cache) sc = sc_alloc_at(st, h_idx);
     uint32_t w_start = g_w.n;
     int tbuf_gw = vka_tex_gw_tbuf_pending(0, UINT64_MAX);
     for (int i = 0; i < n; i++) {
