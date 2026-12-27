@@ -1744,7 +1744,7 @@ typedef struct {
     uint64_t ad[SC_MAX];
     uint8_t dim[SC_MAX];
 } stage_cache_t;
-enum { SC_WAYS = 4 };
+enum { SC_WAYS = 16 };
 static stage_cache_t g_sc[VKA_NSTAGE][SC_WAYS];
 static uint8_t g_sc_rr[VKA_NSTAGE];
 static uint64_t g_sc_gen = 1, g_sc_walk_hit, g_sc_walk_miss, g_sc_write_hit, g_sc_write_miss;
@@ -1779,7 +1779,7 @@ static int sh_has_ubo_ind(const vka_shader *s) {
 }
 
 static int sc_stage_cacheable(const vka_dstate *d, int st, const vka_shader *s, const vka_res *r, int nr) {
-    if (st == 5 || nr <= 0 || nr > SC_MAX || UB.q.n || g_rtl_pass || tex_peek_any() || V.fb_loop) return 0;
+    if (st == 5 || nr <= 0 || nr > SC_MAX || UB.q.n || g_rtl_pass || tex_peek_any()) return 0;
     if (vka_tex_gw_tbuf_pending(0, UINT64_MAX)) return 0;
     if (st == 1 && (s->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) return 0;
     for (int i = 0; i < nr; i++) {
