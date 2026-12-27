@@ -1733,7 +1733,8 @@ typedef struct {
     const vka_shader *sh;
     uint64_t s_ubo, s_ssbo, s_tex, s_push;
     int tex_base, samp_base, tex_first, samp_first;
-    uint32_t base_instance, samples;
+    uint32_t base_instance, samples, rsc_w, rsc_h;
+    int rsc;
     vka_gmem_gen_t mgen;
     int nr, pool, has_rw_img, walked, writes_ok, nw;
     vka_res r[SC_MAX];
@@ -1744,7 +1745,7 @@ typedef struct {
     uint64_t ad[SC_MAX];
     uint8_t dim[SC_MAX];
 } stage_cache_t;
-enum { SC_WAYS = 16 };
+enum { SC_WAYS = 32 };
 static stage_cache_t g_sc[VKA_NSTAGE][SC_WAYS];
 static uint8_t g_sc_rr[VKA_NSTAGE];
 static uint64_t g_sc_gen = 1, g_sc_walk_hit, g_sc_walk_miss, g_sc_write_hit, g_sc_write_miss;
@@ -1782,7 +1783,7 @@ static int sc_stage_cacheable(const vka_dstate *d, int st, const vka_shader *s, 
     if (st == 5 || nr <= 0 || nr > SC_MAX || UB.q.n || g_rtl_pass || tex_peek_any()) return 0;
     if (st == 1 && (s->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) return 0;
     for (int i = 0; i < nr; i++) {
-        if (r[i].what == VKA_R_GMEM_MAP || r[i].what == VKA_R_GMEM_LOG || r[i].what == VKA_R_SUPPORT) return 0;
+        if (r[i].what == VKA_R_GMEM_MAP || r[i].what == VKA_R_GMEM_LOG) return 0;
         if (r[i].what == VKA_R_BUF && r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && (r[i].flags & DMSH_VK_BF_RW)) return 0;
         if (r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) return 0;
         if (r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) return 0;
@@ -1810,12 +1811,25 @@ static int sc_emit_cached(const stage_cache_t *sc) {
     return 1;
 }
 
+static int sc_res_same(const vka_res *a, const vka_res *b, int n) {
+    for (int i = 0; i < n; i++) {
+        if (a[i].what != b[i].what || a[i].desc != b[i].desc || a[i].binding != b[i].binding ||
+            a[i].elem != b[i].elem || a[i].dim != b[i].dim || a[i].flags != b[i].flags ||
+            a[i].bank != b[i].bank || a[i].tid != b[i].tid || a[i].sid != b[i].sid ||
+            a[i].addr != b[i].addr || a[i].size != b[i].size) return 0;
+    }
+    return 1;
+}
+
 static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const vka_res *r, int n, int pool, c0_at *c0) {
     stage_cache_t *sc = sc_enabled() ? sc_acquire(st, sh) : NULL;
     int can_cache = sc && sc_stage_cacheable(d, st, sh, r, n);
-    if (can_cache && sc->gen == g_sc_gen && sc->sh == sh && sc->writes_ok && sc->nr == n && !memcmp(sc->r, r, (size_t)n * sizeof *r)
+    uint32_t rw = R.on ? R.full_w : 0, rh = R.on ? R.full_h : 0;
+    int rsc = R.on ? R.rsc : 0;
+    if (can_cache && sc->gen == g_sc_gen && sc->sh == sh && sc->writes_ok && sc->nr == n && sc_res_same(sc->r, r, n)
         && sc->tex_base == d->b.tex_base && sc->samp_base == d->b.samp_base && sc->tex_first == d->b.tex_first && sc->samp_first == d->b.samp_first
-        && sc->base_instance == d->b.base_instance && sc->samples == d->b.samples && sc->s_push == d->s_push && vka_gmem_gen_eq(sc->mgen, vka_gmem_gen())) {
+        && sc->base_instance == d->b.base_instance && sc->samples == d->b.samples && sc->s_push == d->s_push
+        && sc->rsc == rsc && sc->rsc_w == rw && sc->rsc_h == rh && vka_gmem_gen_eq(sc->mgen, vka_gmem_gen())) {
         g_sc_write_hit++;
         return sc_emit_cached(sc);
     }
@@ -1956,7 +1970,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             sc->gen = g_sc_gen; sc->sh = sh; sc->nr = n; sc->nw = nw; sc->writes_ok = 1;
             sc->s_ubo = d->s_ubo[st]; sc->s_ssbo = d->s_ssbo[st]; sc->s_tex = d->s_tex[st]; sc->s_push = d->s_push;
             sc->tex_base = d->b.tex_base; sc->samp_base = d->b.samp_base; sc->tex_first = d->b.tex_first; sc->samp_first = d->b.samp_first;
-            sc->base_instance = d->b.base_instance; sc->samples = d->b.samples; sc->mgen = vka_gmem_gen();
+            sc->base_instance = d->b.base_instance; sc->samples = d->b.samples; sc->rsc = rsc; sc->rsc_w = rw; sc->rsc_h = rh; sc->mgen = vka_gmem_gen();
             memcpy(sc->r, r, (size_t)n * sizeof *r);
             memcpy(sc->w, &g_w.w[w_start], (size_t)nw * sizeof *sc->w);
             memcpy(sc->bi, &g_w.bi[w_start], (size_t)nw * sizeof *sc->bi);
