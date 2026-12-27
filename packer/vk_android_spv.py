@@ -806,17 +806,30 @@ def low_bits(m):
 
 
 def ubo_const_lanes(m):
-    """An access chain into a uniform buffer whose index is known whatever the inputs (low_bits: all 32 bits) takes that constant instead. The translator reads an
-    LDC at a register offset as one float of the block's vec4 array: element offset >> 4, component (offset >> 2) & 3; with the offset a multiple of 16 plus a
-    constant (a record of a probe or bone table) the component is a constant, which lets the driver load the element's word instead of the vec4 and a select
-    (NieR:Automata's FilterSelectCube: 3.0 → 1.7 ms on an Adreno 740). → how many indices were replaced"""
+    """An access chain into a uniform buffer whose index is known whatever the inputs (low_bits: all 32 bits, or >= 2 low bits when indexing a vec4 component) takes
+    that constant instead. The translator reads an LDC at a register offset as one float of the block's vec4 array: element offset >> 4, component (offset >> 2) & 3;
+    with a dynamic record (id * stride + field) the element varies with id while the low 2 bits of the component are fixed, turning a dynamic vec4 select into a
+    constant component extract. → how many indices were replaced"""
     kb = low_bits(m); ty = {x[2]: x[1] for x in m.ins if x[0] & 0xffff in LOW_BITS_OPS and len(x) >= 4}
     n = 0
     for x in [y for y in m.ins if y[0] & 0xffff in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and len(y) >= 5 and m.vars.get(y[3], (0, None))[1] == SC_UNIFORM]:
+        cur_t = m.pointee(m.vars[x[3]][0])[1]
         for p in range(4, len(x)):   # (add_const puts a new constant before the functions)
             v = x[p]
-            if v in m.consts or v not in ty or kb.get(v, (0, 0))[0] != 32: continue
-            x[p] = m.add_const(ty[v], kb[v][1]); n += 1
+            op_t = m.op(cur_t)
+            k, val = kb.get(v, (0, 0))
+            if v not in m.consts and v in ty:
+                if k == 32:
+                    x[p] = m.add_const(ty[v], val); n += 1
+                elif op_t == OP_TYPE_VECTOR and m.types[cur_t][3] == 4 and k >= 2:
+                    x[p] = m.add_const(ty[v], val & 3); n += 1
+            if op_t == OP_TYPE_STRUCT:
+                c = const_int(m, x[p])
+                cur_t = m.types[cur_t][2 + c] if c is not None and 2 + c < len(m.types[cur_t]) else None
+            elif op_t in (OP_TYPE_ARRAY, OP_TYPE_RUNTIME_ARRAY, OP_TYPE_VECTOR):
+                cur_t = m.types[cur_t][2]
+            else:
+                cur_t = None
     return n
 # PEANUTS end
 

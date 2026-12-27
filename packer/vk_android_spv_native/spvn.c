@@ -1205,10 +1205,28 @@ static int64_t ubo_const_lanes(M *m)
     int64_t cnt = 0;
     for (size_t i = 0; i < chains.n; i++) {
         Ins *x = chains.v[i];
+        uint32_t cur_t = NONE;
+        pointee(m, m->var_ptr[x->w[3]], NULL, &cur_t);
         for (uint32_t p = 4; p < x->n; p++) {
             uint32_t v = x->w[p];
-            if (CO(m, v) || v >= n || !T[v] || K[v] != 32) continue;
-            x->w[p] = add_const(m, T[v], V[v]); cnt++;
+            int op_t = cur_t != NONE ? op_of(m, cur_t) : -1;
+            if (!CO(m, v) && v < n && T[v]) {
+                if (K[v] == 32) {
+                    x->w[p] = add_const(m, T[v], V[v]); cnt++;
+                } else if (op_t == OP_TYPE_VECTOR && AT(m, m->types[cur_t], 3) == 4 && K[v] >= 2) {
+                    x->w[p] = add_const(m, T[v], V[v] & 3u); cnt++;
+                }
+            }
+            if (op_t == OP_TYPE_STRUCT) {
+                Ins *ci = CO(m, x->w[p]);
+                uint32_t idx = (ci && int_type(m, ci->w[1], NULL, NULL)) ? AT(m, ci, 3) : UINT32_MAX;
+                Ins *st = m->types[cur_t];
+                cur_t = (idx != UINT32_MAX && 2 + (size_t)idx < st->n) ? st->w[2 + idx] : NONE;
+            } else if (op_t == OP_TYPE_ARRAY || op_t == OP_TYPE_RUNTIME_ARRAY || op_t == OP_TYPE_VECTOR) {
+                cur_t = AT(m, m->types[cur_t], 2);
+            } else {
+                cur_t = NONE;
+            }
         }
     }
     return cnt;
