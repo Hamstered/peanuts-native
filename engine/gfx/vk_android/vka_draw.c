@@ -1780,7 +1780,6 @@ static int sh_has_ubo_ind(const vka_shader *s) {
 
 static int sc_stage_cacheable(const vka_dstate *d, int st, const vka_shader *s, const vka_res *r, int nr) {
     if (st == 5 || nr <= 0 || nr > SC_MAX || UB.q.n || g_rtl_pass || tex_peek_any()) return 0;
-    if (vka_tex_gw_tbuf_pending(0, UINT64_MAX)) return 0;
     if (st == 1 && (s->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) return 0;
     for (int i = 0; i < nr; i++) {
         if (r[i].what == VKA_R_GMEM_MAP || r[i].what == VKA_R_GMEM_LOG || r[i].what == VKA_R_SUPPORT) return 0;
