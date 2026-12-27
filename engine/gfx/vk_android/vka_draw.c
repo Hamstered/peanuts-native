@@ -97,13 +97,15 @@ static void ds_forget(void);   // (below)
 static void drv_memo_reset(void);
 static void rp_miss_reset(void);   // g_miss_n, below: a submission's draws start the render-area miss count again
 static void tbc_reset(void);   // (below)
+static void sc_reset(void);
 static int g_tbs_on; static uint64_t g_tbs_sub = 1;   // static texel buffers (tbuf_static): DM_VK_TBUF_STATIC as this submission read it, and the submissions recorded with it on
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     g_cb = cb; g_slot = slot % NSLOT; vka_dyn_invalidate();
     rp_miss_reset();
     { void vka_mem_rec_thread(void); vka_mem_rec_thread(); }   // the address lookups' cache outside TLS for the recording thread (vka_mem.c)
     drv_memo_reset();   // the last submission's scratch spans go with its fence
-    tbc_reset();   // so do the copies of read-only texel buffers (tbuf_view)
+    tbc_reset();
+    sc_reset();   // so do the copies of read-only texel buffers (tbuf_view)
     if ((g_tbs_on = VKA_ENV("DM_VK_TBUF_STATIC", 1) != 0)) g_tbs_sub++;   // static texel buffers look at each range once a submission (tbuf_static); live, from this submission
     g_prof_all = VKA_ENV("DM_VK_PROF", 0) != 0; g_prof = g_prof_all; g_prof_every = VKA_ENV("DM_VK_PACE_LOG", 5000) > 0 ? VKA_ENV("DM_VK_PACE_PROF", 16) : 0; g_dyn_filter = VKA_ENV("DM_VK_DYN_FILTER", !V.qcom_old); g_pass_keep = VKA_ENV("DM_VK_PASS_KEEP", 1); g_vb_filter = VKA_ENV("DM_VK_VB_FILTER", 1); g_inst_on = VKA_ENV("DM_VK_INSTANCE", 0);   // live: from this submission; !V.qcom_old
     g_vin_skip = VKA_ENV("DM_VK_VIN_SKIP", 1);
@@ -1725,7 +1727,83 @@ static int csa_find(uint16_t binding, uint16_t elem, VkImageView *v, VkFormat *f
     return 0;
 }
 
+enum { SC_MAX = 256 };
+typedef struct {
+    uint64_t gen;
+    const vka_shader *sh;
+    uint64_t s_ubo, s_ssbo, s_tex, s_push;
+    int tex_base, samp_base, tex_first, samp_first;
+    uint32_t base_instance, samples;
+    vka_gmem_gen_t mgen;
+    int nr, pool, has_rw_img, walked, writes_ok, nw;
+    vka_res r[SC_MAX];
+    VkWriteDescriptorSet w[SC_MAX];
+    VkDescriptorBufferInfo bi[SC_MAX];
+    VkDescriptorImageInfo ii[SC_MAX];
+    VkBufferView bv[SC_MAX];
+    uint64_t ad[SC_MAX];
+    uint8_t dim[SC_MAX];
+} stage_cache_t;
+static stage_cache_t g_sc[VKA_NSTAGE];
+static uint64_t g_sc_gen = 1, g_sc_walk_hit, g_sc_walk_miss, g_sc_write_hit, g_sc_write_miss;
+static void sc_reset(void) { if (!++g_sc_gen) { memset(g_sc, 0, sizeof g_sc); g_sc_gen = 1; } }
+static int sc_enabled(void) { return VKA_ENV("DM_VK_STAGE_DESC_CACHE", 1) != 0; }
+
+static int sh_has_ubo_ind(const vka_shader *s) {
+    if (!s || !s->e || !s->b) return 1;
+    for (unsigned i = 0; i < s->e->bind_count; i++) {
+        const dmsh_vk_bind *b = &s->b[i];
+        if (b->kind == DMSH_VK_KIND_TEX_UBO || b->kind == DMSH_VK_KIND_SAMP_UBO ||
+            b->kind == DMSH_VK_KIND_SBUF_UBO || b->kind == DMSH_VK_KIND_IMG_UBO ||
+            b->skind == DMSH_VK_KIND_SAMP_UBO || (b->flags & VKA_BF_TABPOOL)) return 1;
+    }
+    return 0;
+}
+
+static int sc_stage_cacheable(const vka_dstate *d, int st, const vka_shader *s, const vka_res *r, int nr) {
+    if (st == 5 || nr <= 0 || nr > SC_MAX || UB.q.n || g_rtl_pass || tex_peek_any() || V.fb_loop) return 0;
+    if (vka_rs_on() && (st == 1 || s->rs_fetch)) return 0;
+    if (vka_tex_gw_tbuf_pending(0, UINT64_MAX)) return 0;
+    if (st == 1 && (s->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) return 0;
+    for (int i = 0; i < nr; i++) {
+        if (r[i].what == VKA_R_GMEM_MAP || r[i].what == VKA_R_GMEM_LOG) return 0;
+        if (r[i].what == VKA_R_BUF && r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && (r[i].flags & DMSH_VK_BF_RW)) return 0;
+        if (r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) return 0;
+        if (r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) return 0;
+        if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG) && r[i].tid > 0 && vka_tex_id_is_buffer(r[i].tid)) return 0;
+    }
+    return 1;
+}
+
+static int sc_emit_cached(const stage_cache_t *sc) {
+    if (g_w.n + (uint32_t)sc->nw > VKA_DESC_MAX) { VRED_ONCE("more than %d descriptors in one draw", (int)VKA_DESC_MAX); return 0; }
+    uint32_t base = g_w.n;
+    memcpy(&g_w.w[base], sc->w, (size_t)sc->nw * sizeof *sc->w);
+    memcpy(&g_w.bi[base], sc->bi, (size_t)sc->nw * sizeof *sc->bi);
+    memcpy(&g_w.ii[base], sc->ii, (size_t)sc->nw * sizeof *sc->ii);
+    memcpy(&g_w.bv[base], sc->bv, (size_t)sc->nw * sizeof *sc->bv);
+    memcpy(&g_w.ad[base], sc->ad, (size_t)sc->nw * sizeof *sc->ad);
+    memcpy(&g_w.dim[base], sc->dim, (size_t)sc->nw * sizeof *sc->dim);
+    for (int i = 0; i < sc->nw; i++) {
+        VkWriteDescriptorSet *w = &g_w.w[base + (uint32_t)i];
+        if (w->pBufferInfo) w->pBufferInfo = &g_w.bi[base + (uint32_t)i];
+        else if (w->pImageInfo) w->pImageInfo = &g_w.ii[base + (uint32_t)i];
+        else if (w->pTexelBufferView) w->pTexelBufferView = &g_w.bv[base + (uint32_t)i];
+    }
+    g_w.n += (uint32_t)sc->nw;
+    return 1;
+}
+
 static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const vka_res *r, int n, int pool, c0_at *c0) {
+    stage_cache_t *sc = (st >= 0 && st < VKA_NSTAGE) ? &g_sc[st] : NULL;
+    int can_cache = sc && sc_enabled() && sc_stage_cacheable(d, st, sh, r, n);
+    if (can_cache && sc->gen == g_sc_gen && sc->sh == sh && sc->writes_ok && sc->nr == n
+        && sc->tex_base == d->b.tex_base && sc->samp_base == d->b.samp_base && sc->tex_first == d->b.tex_first && sc->samp_first == d->b.samp_first
+        && sc->base_instance == d->b.base_instance && sc->samples == d->b.samples && sc->s_push == d->s_push && vka_gmem_gen_eq(sc->mgen, vka_gmem_gen())) {
+        g_sc_write_hit++;
+        return sc_emit_cached(sc);
+    }
+    uint32_t w_start = g_w.n;
     int tbuf_gw = vka_tex_gw_tbuf_pending(0, UINT64_MAX);
     for (int i = 0; i < n; i++) {
         if (g_w.n == VKA_DESC_MAX) { VRED_ONCE("more than %d descriptors in one draw", (int)VKA_DESC_MAX); return 0; }   // VKA_DESC_MAX
@@ -1855,23 +1933,66 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
         }
         g_w.n++;
     }
+    if (can_cache) {
+        int nw = (int)(g_w.n - w_start);
+        if (nw == n) {
+            if (sc->gen != g_sc_gen || sc->sh != sh) sc->walked = 0;
+            sc->gen = g_sc_gen; sc->sh = sh; sc->nr = n; sc->nw = nw; sc->writes_ok = 1;
+            sc->s_ubo = d->s_ubo[st]; sc->s_ssbo = d->s_ssbo[st]; sc->s_tex = d->s_tex[st]; sc->s_push = d->s_push;
+            sc->tex_base = d->b.tex_base; sc->samp_base = d->b.samp_base; sc->tex_first = d->b.tex_first; sc->samp_first = d->b.samp_first;
+            sc->base_instance = d->b.base_instance; sc->samples = d->b.samples; sc->mgen = vka_gmem_gen();
+            memcpy(sc->r, r, (size_t)n * sizeof *r);
+            memcpy(sc->w, &g_w.w[w_start], (size_t)nw * sizeof *sc->w);
+            memcpy(sc->bi, &g_w.bi[w_start], (size_t)nw * sizeof *sc->bi);
+            memcpy(sc->ii, &g_w.ii[w_start], (size_t)nw * sizeof *sc->ii);
+            memcpy(sc->bv, &g_w.bv[w_start], (size_t)nw * sizeof *sc->bv);
+            memcpy(sc->ad, &g_w.ad[w_start], (size_t)nw * sizeof *sc->ad);
+            memcpy(sc->dim, &g_w.dim[w_start], (size_t)nw * sizeof *sc->dim);
+        }
+    } else if (sc && sc->gen == g_sc_gen && sc->sh == sh) {
+        sc->writes_ok = 0;
+    }
+    if (st != 5) g_sc_write_miss++;
     return 1;
 }
 // Each stage's bindings, walked once a draw or dispatch (walk_all): the images first used are made from them (make_images), then set 0 is written from them (bind_sets)
-static struct { int n[VKA_NSTAGE], pool[VKA_NSTAGE], has_rw_img; char why[VKA_NSTAGE][200]; vka_res r[VKA_NSTAGE][VKA_DESC_MAX]; } g_wk;   // VKA_DESC_MAX; has_rw_img
+static struct { int n[VKA_NSTAGE], pool[VKA_NSTAGE], has_rw_img, cached[VKA_NSTAGE]; char why[VKA_NSTAGE][200]; vka_res r[VKA_NSTAGE][VKA_DESC_MAX]; } g_wk;
 static void walk_all(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE]) {
     uint64_t t0_ = g_prof ? cntvct() : 0;
-    vka_texu_elem = VKA_ENV("DM_VK_TEXU_ELEM", 1);   // see vka_bind.h (live, A/B)
-    if (vka_rs_on()) memset(g_rsx, 0, sizeof g_rsx);   // (rs_fetch_fix sets it for the walk's draw or dispatch)
+    vka_texu_elem = VKA_ENV("DM_VK_TEXU_ELEM", 1);
+    if (vka_rs_on()) memset(g_rsx, 0, sizeof g_rsx);
     g_wk.has_rw_img = 0;
+    int use_sc = sc_enabled();
+    vka_gmem_gen_t mg = vka_gmem_gen();
     for (int st = 0; st < VKA_NSTAGE; st++) {
-        vka_shader *s = sh[st]; g_wk.n[st] = 0; g_wk.pool[st] = 0; if (!s) continue;
+        vka_shader *s = sh[st]; g_wk.n[st] = 0; g_wk.pool[st] = 0; g_wk.cached[st] = 0; if (!s) continue;
+        stage_cache_t *sc = &g_sc[st];
+        if (use_sc && st != 5 && sc->gen == g_sc_gen && sc->sh == s && sc->walked
+            && sc->s_ubo == d->s_ubo[st] && sc->s_ssbo == d->s_ssbo[st] && sc->s_tex == d->s_tex[st] && sc->s_push == d->s_push
+            && sc->tex_base == d->b.tex_base && sc->samp_base == d->b.samp_base && sc->tex_first == d->b.tex_first && sc->samp_first == d->b.samp_first
+            && sc->base_instance == d->b.base_instance && sc->samples == d->b.samples && vka_gmem_gen_eq(sc->mgen, mg)) {
+            g_wk.n[st] = sc->nr; g_wk.pool[st] = sc->pool; g_wk.cached[st] = 1;
+            if (sc->nr > 0) memcpy(g_wk.r[st], sc->r, (size_t)sc->nr * sizeof *sc->r);
+            if (sc->has_rw_img && !(st == 1 && d->rast_discard)) g_wk.has_rw_img = 1;
+            g_sc_walk_hit++;
+            continue;
+        }
+        if (st != 5) g_sc_walk_miss++;
         g_wk.n[st] = vka_walk(&d->b, st, s->e, s->b, s->lib->h->ssbo_align, V.sb_align, rd_cb, NULL, g_wk.r[st], VKA_DESC_MAX, &g_wk.pool[st], g_wk.why[st], sizeof g_wk.why[st]);
-        // fast-path check for rp_begin storeOp guard
-        if (!g_wk.has_rw_img && !(st == 1 && d->rast_discard))
-            for (int i = 0; i < g_wk.n[st]; i++)
-                if (g_wk.r[st][i].what == VKA_R_IMG && (g_wk.r[st][i].flags & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC)) && g_wk.r[st][i].tid > 0) { g_wk.has_rw_img = 1; break; }
-
+        int rw_img = 0;
+        for (int i = 0; i < g_wk.n[st]; i++)
+            if (g_wk.r[st][i].what == VKA_R_IMG && (g_wk.r[st][i].flags & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC)) && g_wk.r[st][i].tid > 0) { rw_img = 1; break; }
+        if (rw_img && !(st == 1 && d->rast_discard)) g_wk.has_rw_img = 1;
+        if (use_sc && st != 5 && g_wk.n[st] >= 0 && g_wk.n[st] <= SC_MAX && !sh_has_ubo_ind(s)) {
+            sc->gen = g_sc_gen; sc->sh = s; sc->nr = g_wk.n[st]; sc->pool = g_wk.pool[st]; sc->has_rw_img = rw_img; sc->walked = 1;
+            sc->writes_ok = 0;
+            sc->s_ubo = d->s_ubo[st]; sc->s_ssbo = d->s_ssbo[st]; sc->s_tex = d->s_tex[st]; sc->s_push = d->s_push;
+            sc->tex_base = d->b.tex_base; sc->samp_base = d->b.samp_base; sc->tex_first = d->b.tex_first; sc->samp_first = d->b.samp_first;
+            sc->base_instance = d->b.base_instance; sc->samples = d->b.samples; sc->mgen = mg;
+            if (g_wk.n[st] > 0) memcpy(sc->r, g_wk.r[st], (size_t)g_wk.n[st] * sizeof *sc->r);
+        } else if (sc && sc->gen == g_sc_gen && sc->sh == s) {
+            sc->walked = 0; sc->writes_ok = 0;
+        }
     }
     if (g_prof) g_ps[0] += cntvct() - t0_;
 }
@@ -1960,6 +2081,16 @@ void vka_drv_memo_stats(char *b, size_t n) {
              "partial pushes (DM_VK_PUSH_DELTA) wrote %.0f %% of their descriptors", h + m ? 100.0 * h / (double)(h + m) : 0.0, sk + pu ? 100.0 * sk / (double)(sk + pu) : 0.0,
              g_pd_delta_all ? 100.0 * g_pd_delta_w / (double)g_pd_delta_all : 0.0);
     g_pd_delta_w = g_pd_delta_all = 0;
+    {
+        static uint64_t wh0, wm0, rh0, rm0;
+        uint64_t wh = g_sc_walk_hit - wh0, wm = g_sc_walk_miss - wm0, rh = g_sc_write_hit - rh0, rm = g_sc_write_miss - rm0;
+        wh0 = g_sc_walk_hit; wm0 = g_sc_walk_miss; rh0 = g_sc_write_hit; rm0 = g_sc_write_miss;
+        size_t l = strlen(b);
+        if ((wh + wm || rh + rm) && l < n)
+            snprintf(b + l, n - l, "; stage cache (DM_VK_STAGE_DESC_CACHE): walk %.0f%% hit (%llu/%llu), writes %.0f%% hit (%llu/%llu)",
+                     wh + wm ? 100.0 * wh / (double)(wh + wm) : 0.0, (unsigned long long)wh, (unsigned long long)(wh + wm),
+                     rh + rm ? 100.0 * rh / (double)(rh + rm) : 0.0, (unsigned long long)rh, (unsigned long long)(rh + rm));
+    }
     if (vka_desc_lock_on) {   // DM_VK_DESC_LOCK (vka_dev.c): descriptor writes through its lock since the last line, and how many found the other thread in the driver
         static uint64_t c0, w0; uint64_t c = atomic_load_explicit(&vka_desc_lock_calls, memory_order_relaxed), w = atomic_load_explicit(&vka_desc_lock_waits, memory_order_relaxed);
         size_t l = strlen(b); if (l < n) snprintf(b + l, n - l, "; descriptor writes one at a time (DM_VK_DESC_LOCK): %llu, %llu waited for the other thread", (unsigned long long)(c - c0), (unsigned long long)(w - w0));
@@ -2077,6 +2208,11 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
         int n = g_wk.n[st];
         if (n < 0) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 16) VRED("shader %016llx: %s; skipped", (unsigned long long)s->key, g_wk.why[st]); return 0; }
         any_pool |= g_wk.pool[st] & VKA_POOL_READS;   // not the dynamic handle arrays' bit
+        if (g_wk.cached[st] && g_sc[st].gen == g_sc_gen && g_sc[st].sh == s && g_sc[st].writes_ok && sc_stage_cacheable(d, st, s, g_wk.r[st], n)) {
+            g_sc_write_hit++;
+            if (!sc_emit_cached(&g_sc[st])) return 0;
+            continue;
+        }
         if (!stage_writes(d, st, s, g_wk.r[st], n, g_wk.pool[st], st == 5 ? c0 : NULL)) return 0;
     }
     if (g_prof) g_ps[1] += cntvct() - t1_;
