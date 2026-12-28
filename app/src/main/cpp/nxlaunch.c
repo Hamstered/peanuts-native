@@ -709,6 +709,40 @@ JNIEXPORT jint JNICALL Java_dev_peanuts_app_Native_pinThreads(JNIEnv *env, jclas
         fprintf(stderr, "[nxlaunch] thread placement: the replay thread on %d core(s) at %ld MHz, the encoder and the game on %d%s\n",
                 CPU_COUNT(&fast), top / 1000, CPU_COUNT(&mid), CPU_EQUAL(&mid, &fast) ? " (the same: no middle cluster)" : "");
     }
+    // DM_VK_FAST_MID=1: keep everything off the power-hungry prime core (X4) and split the mid cluster (A720):
+    // 1 mid core exclusively for vk-replay, and the remaining mid cores for vk-enc and guest threads.
+    const char *fm = getenv("DM_VK_FAST_MID");
+    if (fm && atoi(fm) > 0 && !CPU_EQUAL(&mid, &fast) && CPU_COUNT(&mid) >= 2) {
+        cpu_set_t mid_rep, mid_rest = mid;
+        CPU_ZERO(&mid_rep);
+        for (int c = CPU_SETSIZE - 1; c >= 0; c--) {
+            if (CPU_ISSET(c, &mid_rest)) { CPU_SET(c, &mid_rep); CPU_CLR(c, &mid_rest); break; }
+        }
+        static int fm_logged;
+        if (!fm_logged) {
+            fprintf(stderr, "[nxlaunch] thread placement (DM_VK_FAST_MID=1): prime core off, replay on %d mid core, encoder+game on %d mid cores\n",
+                    CPU_COUNT(&mid_rep), CPU_COUNT(&mid_rest));
+            fm_logged = 1;
+        }
+        DIR *d = opendir("/proc/self/task"); if (!d) return 0;
+        int placed = 0; struct dirent *e;
+        while ((e = readdir(d))) {
+            int tid = atoi(e->d_name); if (tid <= 0) continue;
+            char path[64], name[32] = ""; snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+            FILE *f = fopen(path, "r"); if (!f) continue;
+            if (!fgets(name, sizeof name, f)) name[0] = 0; fclose(f);
+            name[strcspn(name, "\n")] = 0;
+            int g = !strcmp(name, "vk-replay") ? 1 : !strcmp(name, "vk-enc") || !strncmp(name, "0x", 2) ? 2 : 0;
+            if (!g) continue;
+            const cpu_set_t *to = g == 1 ? &mid_rep : &mid_rest;
+            cpu_set_t cur;
+            if (!sched_getaffinity(tid, sizeof cur, &cur) && CPU_EQUAL(&cur, to)) continue;
+            if (!sched_setaffinity(tid, sizeof *to, to)) placed++;
+        }
+        closedir(d);
+        return placed;
+    }
+
     // With two fast cores, give replay and guest main one each. Leave the other guest threads on the middle cores.
     cpu_set_t replay = fast, main_core = fast;
     int isolate = separateMain && CPU_COUNT(&fast) == 2 && !CPU_EQUAL(&fast, &mid);
