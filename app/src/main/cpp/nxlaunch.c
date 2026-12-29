@@ -709,21 +709,49 @@ JNIEXPORT jint JNICALL Java_dev_peanuts_app_Native_pinThreads(JNIEnv *env, jclas
         fprintf(stderr, "[nxlaunch] thread placement: the replay thread on %d core(s) at %ld MHz, the encoder and the game on %d%s\n",
                 CPU_COUNT(&fast), top / 1000, CPU_COUNT(&mid), CPU_EQUAL(&mid, &fast) ? " (the same: no middle cluster)" : "");
     }
-    // DM_VK_FAST_MID=1: keep everything off the power-hungry prime core (X4) and split the mid cluster (A720):
-    // 1 mid core exclusively for vk-replay, and the remaining mid cores for vk-enc and guest threads.
-    const char *fm = getenv("DM_VK_FAST_MID");
-    if (fm && atoi(fm) > 0 && !CPU_EQUAL(&mid, &fast) && CPU_COUNT(&mid) >= 2) {
-        cpu_set_t mid_rep, mid_rest = mid;
-        CPU_ZERO(&mid_rep);
-        for (int c = CPU_SETSIZE - 1; c >= 0; c--) {
-            if (CPU_ISSET(c, &mid_rest)) { CPU_SET(c, &mid_rep); CPU_CLR(c, &mid_rest); break; }
+    // DM_VK_THREADS_SET (0=stock, 1=all on mid A720, 2=isolated mid + mid/little, 3=gfx on mid A720 + game on mid/little, 4=replay on X4 + enc on mid + game on mid/little)
+    const char *ts_env = getenv("DM_VK_THREADS_SET");
+    int tset = ts_env ? atoi(ts_env) : 0;
+    if (tset > 0 && !CPU_EQUAL(&mid, &fast)) {
+        cpu_set_t small, mid_plus_small;
+        CPU_ZERO(&small);
+        int ncpu = (int)sysconf(_SC_NPROCESSORS_CONF); if (ncpu > CPU_SETSIZE) ncpu = CPU_SETSIZE;
+        for (int c = 0; c < ncpu; c++) if (!CPU_ISSET(c, &fast) && !CPU_ISSET(c, &mid)) CPU_SET(c, &small);
+        CPU_OR(&mid_plus_small, &mid, &small);
+
+        cpu_set_t set_rep = mid, set_enc = mid, set_main = mid, set_game = mid;
+        if (tset == 1) {
+            // Mode 1: all placed threads share the mid cluster (A720), prime (X4) off
+            set_rep = mid; set_enc = mid; set_main = mid; set_game = mid;
+        } else if (tset == 2 && CPU_COUNT(&mid) >= 3) {
+            // Mode 2: vk-replay on 1 dedicated mid core, vk-enc + main on 1 dedicated mid core, other game threads on remaining mid + little cores
+            cpu_set_t rem = mid;
+            CPU_ZERO(&set_rep); CPU_ZERO(&set_enc);
+            int picked = 0;
+            for (int c = CPU_SETSIZE - 1; c >= 0 && picked < 2; c--) {
+                if (!CPU_ISSET(c, &rem)) continue;
+                if (picked == 0) CPU_SET(c, &set_rep);
+                else CPU_SET(c, &set_enc);
+                CPU_CLR(c, &rem);
+                picked++;
+            }
+            set_main = set_enc;
+            CPU_OR(&set_game, &rem, &small);
+        } else if (tset == 3) {
+            // Mode 3: vk-replay and vk-enc on all mid cores (A720), game threads on mid + little cores, prime (X4) off
+            set_rep = mid; set_enc = mid; set_main = mid_plus_small; set_game = mid_plus_small;
+        } else if (tset == 4) {
+            // Mode 4: vk-replay on prime (X4), vk-enc on mid (A720), game threads on mid + little cores
+            set_rep = fast; set_enc = mid; set_main = mid_plus_small; set_game = mid_plus_small;
         }
-        static int fm_logged;
-        if (!fm_logged) {
-            fprintf(stderr, "[nxlaunch] thread placement (DM_VK_FAST_MID=1): prime core off, replay on %d mid core, encoder+game on %d mid cores\n",
-                    CPU_COUNT(&mid_rep), CPU_COUNT(&mid_rest));
-            fm_logged = 1;
+
+        static int last_tset = -1;
+        if (last_tset != tset) {
+            fprintf(stderr, "[nxlaunch] thread placement (DM_VK_THREADS_SET=%d): replay=%d, enc=%d, main=%d, game=%d cores\n",
+                    tset, CPU_COUNT(&set_rep), CPU_COUNT(&set_enc), CPU_COUNT(&set_main), CPU_COUNT(&set_game));
+            last_tset = tset;
         }
+
         DIR *d = opendir("/proc/self/task"); if (!d) return 0;
         int placed = 0; struct dirent *e;
         while ((e = readdir(d))) {
@@ -732,9 +760,12 @@ JNIEXPORT jint JNICALL Java_dev_peanuts_app_Native_pinThreads(JNIEnv *env, jclas
             FILE *f = fopen(path, "r"); if (!f) continue;
             if (!fgets(name, sizeof name, f)) name[0] = 0; fclose(f);
             name[strcspn(name, "\n")] = 0;
-            int g = !strcmp(name, "vk-replay") ? 1 : !strcmp(name, "vk-enc") || !strncmp(name, "0x", 2) ? 2 : 0;
-            if (!g) continue;
-            const cpu_set_t *to = g == 1 ? &mid_rep : &mid_rest;
+            const cpu_set_t *to = NULL;
+            if (!strcmp(name, "vk-replay")) to = &set_rep;
+            else if (!strcmp(name, "vk-enc")) to = &set_enc;
+            else if (!strncmp(name, "0x1001 ", 7)) to = &set_main;
+            else if (!strncmp(name, "0x", 2)) to = &set_game;
+            if (!to || !CPU_COUNT(to)) continue;
             cpu_set_t cur;
             if (!sched_getaffinity(tid, sizeof cur, &cur) && CPU_EQUAL(&cur, to)) continue;
             if (!sched_setaffinity(tid, sizeof *to, to)) placed++;
