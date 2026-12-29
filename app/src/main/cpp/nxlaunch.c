@@ -763,6 +763,49 @@ JNIEXPORT jint JNICALL Java_dev_peanuts_app_Native_pinThreads(JNIEnv *env, jclas
             return placed;
         }
 
+        if (tset == 6 && CPU_COUNT(&mid) >= 4 && CPU_COUNT(&small) >= 3) {
+            int mc[16], nm = 0, sc[16], ns = 0;
+            for (int c = CPU_SETSIZE - 1; c >= 0 && nm < 16; c--) if (CPU_ISSET(c, &mid)) mc[nm++] = c;
+            for (int c = CPU_SETSIZE - 1; c >= 0 && ns < 16; c--) if (CPU_ISSET(c, &small)) sc[ns++] = c;
+            cpu_set_t s_m0, s_m1, s_m2, s_m3, s_s0, s_s1, s_s2;
+            CPU_ZERO(&s_m0); CPU_SET(mc[0], &s_m0); // cpu6: vk-replay
+            CPU_ZERO(&s_m1); CPU_SET(mc[1], &s_m1); // cpu5: vk-enc
+            CPU_ZERO(&s_m2); CPU_SET(mc[2], &s_m2); // cpu4: Thread_0
+            CPU_ZERO(&s_m3); CPU_SET(mc[3], &s_m3); // cpu3: MainDraw + GameTask (anti-phase)
+            CPU_ZERO(&s_s0); CPU_SET(sc[0], &s_s0); // cpu2: 0x1001 main thr + FmergeSetupThread
+            CPU_ZERO(&s_s1); CPU_SET(sc[1], &s_s1); // cpu1: SceneTas / Enlighte / MainJob (even)
+            CPU_ZERO(&s_s2); CPU_SET(sc[2], &s_s2); // cpu0: SceneTas / Enlighte / MainJob (odd)
+
+            static int logged6;
+            if (!logged6) {
+                fprintf(stderr, "[nxlaunch] thread placement (DM_VK_THREADS_SET=6): phased 1-to-1/pair pin: replay=%d, enc=%d, Thread_0=%d, MainDraw+GameTask=%d, main+Fmerge=%d, workers=%d/%d (prime off)\n",
+                        mc[0], mc[1], mc[2], mc[3], sc[0], sc[1], sc[2]);
+                logged6 = 1;
+            }
+            DIR *d = opendir("/proc/self/task"); if (!d) return 0;
+            int placed = 0, rr = 0; struct dirent *e;
+            while ((e = readdir(d))) {
+                int tid = atoi(e->d_name); if (tid <= 0) continue;
+                char path[64], name[32] = ""; snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+                FILE *f = fopen(path, "r"); if (!f) continue;
+                if (!fgets(name, sizeof name, f)) name[0] = 0; fclose(f);
+                name[strcspn(name, "\n")] = 0;
+                const cpu_set_t *to = NULL;
+                if (!strcmp(name, "vk-replay")) to = &s_m0;
+                else if (!strcmp(name, "vk-enc")) to = &s_m1;
+                else if (strstr(name, "Thread_0")) to = &s_m2;
+                else if (strstr(name, "MainDraw") || strstr(name, "GameTask")) to = &s_m3;
+                else if (!strncmp(name, "0x1001 ", 7) || strstr(name, "Fmerge")) to = &s_s0;
+                else if (!strncmp(name, "0x", 2)) { to = (rr++ & 1) ? &s_s2 : &s_s1; }
+                if (!to) continue;
+                cpu_set_t cur;
+                if (!sched_getaffinity(tid, sizeof cur, &cur) && CPU_EQUAL(&cur, to)) continue;
+                if (!sched_setaffinity(tid, sizeof *to, to)) placed++;
+            }
+            closedir(d);
+            return placed;
+        }
+
         cpu_set_t set_rep = mid, set_enc = mid, set_main = mid, set_game = mid;
         if (tset == 1) {
             set_rep = mid; set_enc = mid; set_main = mid; set_game = mid;
