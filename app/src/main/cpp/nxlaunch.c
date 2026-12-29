@@ -846,6 +846,51 @@ JNIEXPORT jint JNICALL Java_dev_peanuts_app_Native_pinThreads(JNIEnv *env, jclas
             return placed;
         }
 
+        if (tset == 8 && CPU_COUNT(&fast) >= 1 && CPU_COUNT(&mid) >= 4 && CPU_COUNT(&small) >= 3) {
+            int fc[8], nf = 0, mc[16], nm = 0, sc[16], ns = 0;
+            for (int c = CPU_SETSIZE - 1; c >= 0 && nf < 8; c--) if (CPU_ISSET(c, &fast)) fc[nf++] = c;
+            for (int c = CPU_SETSIZE - 1; c >= 0 && nm < 16; c--) if (CPU_ISSET(c, &mid)) mc[nm++] = c;
+            for (int c = CPU_SETSIZE - 1; c >= 0 && ns < 16; c--) if (CPU_ISSET(c, &small)) sc[ns++] = c;
+            cpu_set_t s_f0, s_m0, s_m1, s_m2, s_m3, s_s0, s_s[2];
+            CPU_ZERO(&s_f0); CPU_SET(fc[0], &s_f0); // cpu7 (X4): vk-replay (1-to-1)
+            CPU_ZERO(&s_m0); CPU_SET(mc[0], &s_m0); // cpu6 (A720): vk-enc (1-to-1)
+            CPU_ZERO(&s_m1); CPU_SET(mc[1], &s_m1); // cpu5 (A720): MainJob1 (1-to-1)
+            CPU_ZERO(&s_m2); CPU_SET(mc[2], &s_m2); // cpu4 (A720): MainDraw + 0x1001 main thr (anti-phase)
+            CPU_ZERO(&s_m3); CPU_SET(mc[3], &s_m3); // cpu3 (A720): MainJob2 (1-to-1)
+            CPU_ZERO(&s_s0); CPU_SET(sc[0], &s_s0); // cpu2 (A520): 0x101f SceneTas (1-to-1)
+            for (int k = 0; k < 2; k++) { CPU_ZERO(&s_s[k]); CPU_SET(sc[1 + k], &s_s[k]); } // cpu1,0: other 0x*
+
+            static int logged8;
+            if (!logged8) {
+                fprintf(stderr, "[nxlaunch] thread placement (DM_VK_THREADS_SET=8): telemetry-tuned pin: replay=%d(prime), enc=%d, MainJob1=%d, MainDraw+main=%d, MainJob2=%d, SceneTas=%d, rest=%d/%d\n",
+                        fc[0], mc[0], mc[1], mc[2], mc[3], sc[0], sc[1], sc[2]);
+                logged8 = 1;
+            }
+            DIR *d = opendir("/proc/self/task"); if (!d) return 0;
+            int placed = 0, rr = 0; struct dirent *e;
+            while ((e = readdir(d))) {
+                int tid = atoi(e->d_name); if (tid <= 0) continue;
+                char path[64], name[32] = ""; snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+                FILE *f = fopen(path, "r"); if (!f) continue;
+                if (!fgets(name, sizeof name, f)) name[0] = 0; fclose(f);
+                name[strcspn(name, "\n")] = 0;
+                const cpu_set_t *to = NULL;
+                if (!strcmp(name, "vk-replay")) to = &s_f0;
+                else if (!strcmp(name, "vk-enc")) to = &s_m0;
+                else if (strstr(name, "MainJob1")) to = &s_m1;
+                else if (strstr(name, "MainDraw") || !strncmp(name, "0x1001 ", 7)) to = &s_m2;
+                else if (strstr(name, "MainJob2")) to = &s_m3;
+                else if (!strncmp(name, "0x101f ", 7)) to = &s_s0;
+                else if (!strncmp(name, "0x", 2)) { to = &s_s[rr & 1]; rr++; }
+                if (!to) continue;
+                cpu_set_t cur;
+                if (!sched_getaffinity(tid, sizeof cur, &cur) && CPU_EQUAL(&cur, to)) continue;
+                if (!sched_setaffinity(tid, sizeof *to, to)) placed++;
+            }
+            closedir(d);
+            return placed;
+        }
+
         cpu_set_t set_rep = mid, set_enc = mid, set_main = mid, set_game = mid;
         if (tset == 1) {
             set_rep = mid; set_enc = mid; set_main = mid; set_game = mid;
