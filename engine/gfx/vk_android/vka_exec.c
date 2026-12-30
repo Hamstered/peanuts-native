@@ -700,12 +700,13 @@ static void *pe_main(void *arg) {
             VkResult r; while ((r = vk.vkWaitForFences(V.dev, 1, &f, VK_TRUE, 500000000ull)) == VK_TIMEOUT && !vka_hung()) {}
             if (!r && !vk.vkResetFences(V.dev, 1, &f)) pe_fence_put(f);
         }
-        while (vka_done() < e.after) vka_wait_done(e.after, 500000000ull);   // (after a hang the completion thread declares every fence done)
+        while (vka_done() < e.after) vka_wait_done(e.after, 500000000ull);   // (after a hang the completion thread declares every fence done, one by one: vka_parteff_publish)
         post_run(e.ops, e.n);
         g_pe_t[e.seq % VKA_PE_N] = now_ns(); vka_parteff_finish(&g_pe, e.seq);
     }
     return NULL;
 }
+int vka_parts_used(void) { return __atomic_load_n(&g_pe_th, __ATOMIC_RELAXED) > 0; }
 // The effects the part about to end takes with it (NULL: none): out of g_post, with the marker that keeps the rest behind them
 // With 2 an event on its own goes with its part too, and the part ends at most DM_VK_PART_EFFECTS_DRAWS draws after it (chunk_check). XCOM 2 records a timestamp and an event at the
 // start of each frame, and its render thread polls the event (main+0xe34230) before it goes on with the next frame: it waited for the whole frame's GPU work, 24-26 fps in heavy scenes
@@ -720,7 +721,7 @@ static pop *pe_part(int *n, uint64_t *seq, VkFence *fence) {
     int s, k = pe_find(&s);
     if (!k) return NULL;
     if (!g_pe_th) {
-        pthread_t th; g_pe_th = pthread_create(&th, NULL, pe_main, NULL) ? -1 : 1;
+        pthread_t th; __atomic_store_n(&g_pe_th, pthread_create(&th, NULL, pe_main, NULL) ? -1 : 1, __ATOMIC_RELAXED);
         if (g_pe_th < 0) { VRED("part effects: no thread: they stay with the submission"); return NULL; }
         pthread_detach(th); VLOG("part effects: counted samples-passed reports and the events behind them land when their part of the submission is done (DM_VK_PART_EFFECTS)");
     }
@@ -789,10 +790,7 @@ static void chunk(void) {
     }
     VkCommandBuffer next = g_slot[k].x[g_nx++]; g_pe_arm = 0;
     pop *eo = NULL; int en = 0; uint64_t es = 0; VkFence ef = VK_NULL_HANDLE;
-    if (VKA_ENV("DM_VK_PART_EFFECTS", DM_GAME_PART_EFFECTS) && (eo = pe_part(&en, &es, &ef))) {   // what the game may read once it sees such an event is visible to it
-        VkMemoryBarrier hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
-        vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
-    }
+    if (VKA_ENV("DM_VK_PART_EFFECTS", DM_GAME_PART_EFFECTS)) eo = pe_part(&en, &es, &ef);
     // The part's bottom and the next part's top timestamps (the slot's queries were reset at the submission's start, in its first part)
     uint32_t part = g_slot_parts[k]; int ts = g_slot_ts[k] && part < NCHUNK + 1;
     part_arg pe = {g_cb, ts ? k * QPS + 2 * (part - 1) + 1 : UINT32_MAX, gate_take(), ef, eo, en, es, g_sig_last}, pb = {.cb = next, .q = ts ? k * QPS + 2 * part : UINT32_MAX};
@@ -801,6 +799,10 @@ static void chunk(void) {
         VLOG("part %u of the submission of frame %llu ended at %.3f s: %llu draws%s", part, (unsigned long long)g_frame, now_ns() / 1e9, (unsigned long long)(g_stat_draws - g_chunk_d0), zb); }
     vka_gbar_settle(g_cb);   // a game barrier left pending (vka_gbar.c), in this part: it covers the parts after it
     vka_ub_flush();          // flush outside-pass deferred inline uniform updates before part submit
+    if (eo) {   // what the game may read once it sees such an event is visible to it (last in the part: the two lines above can still record GPU writes)
+        VkMemoryBarrier hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
+    }
     vka_up_flush(); vka_up_throttle();   // the upload batch goes first: the part may use what it made (vka_dev.c "Upload batches")
     vka_tex_gw_part();   // the part's GPU writes are on the queue from here (vka_tex_gw.c gw_src_overwritten)
     // With the encoder the part's end, its submit and the next part's reset and begin are made on its thread, in order with the calls before: the replay thread goes on
