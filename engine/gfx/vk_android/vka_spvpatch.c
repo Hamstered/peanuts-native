@@ -2104,6 +2104,7 @@ static int uv_zeros(const uv_ctx *c, uint32_t id, int depth) {   // low bits of 
     switch (op) {
     case UV_IMul: a = uv_zeros(c, x[3], depth + 1); b = uv_zeros(c, x[4], depth + 1); return a + b > 32 ? 32 : a + b;
     case UV_ShiftLeftLogical: if (!uv_const(c, x[4], &v) || v > 31) return 0; a = uv_zeros(c, x[3], depth + 1) + (int)v; return a > 32 ? 32 : a;
+    case UV_ShiftRightLogical: case UV_ShiftRightArithmetic: if (!uv_const(c, x[4], &v) || v > 31) return 0; a = uv_zeros(c, x[3], depth + 1) - (int)v; return a > 0 ? a : 0;
     case UV_BitwiseAnd: a = uv_zeros(c, x[3], depth + 1); b = uv_zeros(c, x[4], depth + 1); return a > b ? a : b;
     case UV_IAdd: case UV_ISub: case UV_BitwiseOr: case UV_BitwiseXor: a = uv_zeros(c, x[3], depth + 1); b = uv_zeros(c, x[4], depth + 1); return a < b ? a : b;
     case UV_SNegate: return uv_zeros(c, x[3], depth + 1);
@@ -2127,7 +2128,7 @@ static int uv_shr2(const uv_ctx *c, uint32_t id, uint32_t *of) {   // id = *of >
 }
 typedef struct { uint32_t base, add, shift, plus, comp; } uv_read;   // the vec4's index: ((base + add) >> shift) + plus
 static int uv_plan(const uv_ctx *c, uint32_t idx, uint32_t comp, uv_read *r) {
-    uint32_t v, word, word2, j, j2, k;
+    uint32_t v, word, word2, bytes, j, j2, k;
     uint32_t lane_val = 0;
     if (uv_const(c, comp, &lane_val)) {
         if (lane_val > 3) return 0;
@@ -2153,7 +2154,6 @@ static int uv_plan(const uv_ctx *c, uint32_t idx, uint32_t comp, uv_read *r) {
     if (v != 3 || !uv_shr2(c, idx, &word2)) return 0;
     word = uv_sum(c, word, &j); word2 = uv_sum(c, word2, &j2);
     if (word != word2 || j != j2) return 0;   // the same word index in both
-    uint32_t bytes;
     if (uv_shr2(c, word, &bytes)) {   // word = (bytes >> 2) + j
         bytes = uv_sum(c, bytes, &k);
         if ((k & 3) || j > 0xffff || uv_zeros(c, bytes, 0) < 4) return 0;
