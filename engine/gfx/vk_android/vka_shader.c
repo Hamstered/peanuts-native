@@ -500,7 +500,7 @@ static void quad_shfl(uint64_t key, int stage, uint32_t **w, size_t *nb) {
 // uniform buffer reads of one float at a time at a component that is the same for every offset, as vec4 loads (vka_spv_ubo_vec has the why: XCOM 2's tiled lights and its
 // characters' bones). DM_VK_UBO_VEC (restart, 0): 1 for a game whose profile or player asks for it. The values read are the same. Counted, the first few shaders logged
 static void ubo_vec(uint64_t key, int stage, uint32_t **w, size_t *nb) {
-    if (!VKA_ENV("DM_VK_UBO_VEC", 0)) return;
+    if (!VKA_ENV("DM_VK_UBO_VEC", 1)) return;
     size_t on = 0; int sites = 0; char e[200] = ""; uint32_t *o = vka_spv_ubo_vec(*w, *nb / 4, &on, &sites, e, sizeof e);
     if (!o) { if (e[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: uniform reads not made vec4 loads: %s", (unsigned long long)key, e); } return; }
     static _Atomic int n; int k = atomic_fetch_add(&n, 1) + 1;
