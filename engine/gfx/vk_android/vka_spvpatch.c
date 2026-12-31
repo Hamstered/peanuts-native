@@ -2087,7 +2087,7 @@ done:
 // component, and the reads of one vec4 look alike to the driver, which keeps one. The vec4 read, the component and so the value are exactly the ones read before, for every
 // offset (an offset that wraps too: the constant's part below 16 never carries into the vec4's index)
 enum { UV_CopyObject = 83, UV_IAdd = 128, UV_ISub = 130, UV_IMul = 132, UV_Select = 169, UV_ShiftRightLogical = 194, UV_ShiftLeftLogical = 196, UV_BitwiseOr = 197,
-       UV_BitwiseAnd = 199, UV_SNegate = 126, UV_CompositeExtract = 81, UV_TypeArray = 28, UV_DecArrayStride = 6 };
+       UV_BitwiseAnd = 199, UV_BitwiseXor = 198, UV_Not = 200, UV_ShiftRightArithmetic = 195, UV_SNegate = 126, UV_CompositeExtract = 81, UV_TypeArray = 28, UV_DecArrayStride = 6 };
 typedef struct { const uint32_t *w; uint32_t bound; uint32_t *def, *cval; uint8_t *isc; } uv_ctx;   // def: the word its instruction starts at (functions only; 0 none)
 static uint32_t uv_strip(const uv_ctx *c, uint32_t id) {   // through bit casts and copies
     while (id < c->bound && c->def[id] && ((c->w[c->def[id]] & 0xffff) == OpBitcast || (c->w[c->def[id]] & 0xffff) == UV_CopyObject)) id = c->w[c->def[id] + 3];
@@ -2098,14 +2098,14 @@ static int uv_op(const uv_ctx *c, uint32_t id) { return id < c->bound && c->def[
 static int uv_zeros(const uv_ctx *c, uint32_t id, int depth) {   // low bits of the value that are always 0, up to 32
     uint32_t v; id = uv_strip(c, id);
     if (uv_const(c, id, &v)) return v ? __builtin_ctz(v) : 32;
-    if (depth > 12) return 0;
+    if (depth > 48) return 0;
     int op = uv_op(c, id); if (op < 0) return 0;
     const uint32_t *x = c->w + c->def[id]; int a, b;
     switch (op) {
     case UV_IMul: a = uv_zeros(c, x[3], depth + 1); b = uv_zeros(c, x[4], depth + 1); return a + b > 32 ? 32 : a + b;
     case UV_ShiftLeftLogical: if (!uv_const(c, x[4], &v) || v > 31) return 0; a = uv_zeros(c, x[3], depth + 1) + (int)v; return a > 32 ? 32 : a;
     case UV_BitwiseAnd: a = uv_zeros(c, x[3], depth + 1); b = uv_zeros(c, x[4], depth + 1); return a > b ? a : b;
-    case UV_IAdd: case UV_ISub: case UV_BitwiseOr: a = uv_zeros(c, x[3], depth + 1); b = uv_zeros(c, x[4], depth + 1); return a < b ? a : b;
+    case UV_IAdd: case UV_ISub: case UV_BitwiseOr: case UV_BitwiseXor: a = uv_zeros(c, x[3], depth + 1); b = uv_zeros(c, x[4], depth + 1); return a < b ? a : b;
     case UV_SNegate: return uv_zeros(c, x[3], depth + 1);
     case UV_Select: a = uv_zeros(c, x[4], depth + 1); b = uv_zeros(c, x[5], depth + 1); return a < b ? a : b;
     default: return 0;
@@ -2113,7 +2113,7 @@ static int uv_zeros(const uv_ctx *c, uint32_t id, int depth) {   // low bits of 
 }
 static uint32_t uv_sum(const uv_ctx *c, uint32_t id, uint32_t *k) {   // id = the returned value + *k (mod 2^32), the constants added on the way
     *k = 0; id = uv_strip(c, id);
-    for (int n = 0; n < 16 && uv_op(c, id) == UV_IAdd; n++) {
+    for (int n = 0; n < 64 && uv_op(c, id) == UV_IAdd; n++) {
         const uint32_t *x = c->w + c->def[id]; uint32_t v;
         if (uv_const(c, x[4], &v)) id = uv_strip(c, x[3]); else if (uv_const(c, x[3], &v)) id = uv_strip(c, x[4]); else break;
         *k += v;
@@ -2128,7 +2128,26 @@ static int uv_shr2(const uv_ctx *c, uint32_t id, uint32_t *of) {   // id = *of >
 typedef struct { uint32_t base, add, shift, plus, comp; } uv_read;   // the vec4's index: ((base + add) >> shift) + plus
 static int uv_plan(const uv_ctx *c, uint32_t idx, uint32_t comp, uv_read *r) {
     uint32_t v, word, word2, j, j2, k;
-    comp = uv_strip(c, comp); if (uv_op(c, comp) != UV_BitwiseAnd) return 0;   // (a constant component has no instruction)
+    uint32_t lane_val = 0;
+    if (uv_const(c, comp, &lane_val)) {
+        if (lane_val > 3) return 0;
+        if (uv_shr2(c, idx, &word)) {
+            word = uv_sum(c, word, &j);
+            if (uv_shr2(c, word, &bytes)) {
+                bytes = uv_sum(c, bytes, &k);
+                if ((k & 3) || j > 0xffff || uv_zeros(c, bytes, 0) < 4) return 0;
+                uint32_t low = (k & 15) + 4 * j;
+                if (((low >> 2) & 3) != lane_val) return 0;
+                *r = (uv_read){ bytes, k & ~15u, 4, low >> 4, lane_val };
+                return 1;
+            }
+            if (uv_zeros(c, word, 0) < 2 || (j & 3) != lane_val) return 0;
+            *r = (uv_read){ word, j & ~3u, 2, 0, lane_val };
+            return 1;
+        }
+        return 0;
+    }
+    comp = uv_strip(c, comp); if (uv_op(c, comp) != UV_BitwiseAnd) return 0;
     const uint32_t *x = c->w + c->def[comp];
     if (uv_const(c, x[4], &v)) word = x[3]; else if (uv_const(c, x[3], &v)) word = x[4]; else return 0;
     if (v != 3 || !uv_shr2(c, idx, &word2)) return 0;
@@ -2185,8 +2204,8 @@ uint32_t *vka_spv_ubo_vec(const uint32_t *w, size_t nw, size_t *out_nw, int *sit
     for (size_t i = func0; i < nw;) {   // where each value the analysis looks through is made, its type, and how often each id's number comes up (literals too: only ever too many)
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || len > nw - i) { why = "malformed module"; goto done; }
-        int two = op == UV_IAdd || op == UV_ISub || op == UV_IMul || op == UV_ShiftRightLogical || op == UV_ShiftLeftLogical || op == UV_BitwiseOr || op == UV_BitwiseAnd;
-        if (((two && len == 5) || ((op == OpBitcast || op == UV_CopyObject || op == UV_SNegate) && len == 4) || (op == UV_Select && len == 6)) && w[i + 1] < bound && isint[w[i + 1]] && w[i + 2] < bound) {
+        int two = op == UV_IAdd || op == UV_ISub || op == UV_IMul || op == UV_ShiftRightLogical || op == UV_ShiftLeftLogical || op == UV_BitwiseOr || op == UV_BitwiseAnd || op == UV_BitwiseXor || op == UV_ShiftRightArithmetic;
+        if (((two && len == 5) || ((op == OpBitcast || op == UV_CopyObject || op == UV_SNegate || op == UV_Not) && len == 4) || (op == UV_Select && len == 6)) && w[i + 1] < bound && isint[w[i + 1]] && w[i + 2] < bound) {
             c.def[w[i + 2]] = (uint32_t)i; ty[w[i + 2]] = w[i + 1];
         }
         for (uint32_t k = 1; k < len; k++) if (w[i + k] < bound) uses[w[i + k]]++;
