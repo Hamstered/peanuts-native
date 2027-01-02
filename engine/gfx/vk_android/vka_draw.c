@@ -2074,7 +2074,7 @@ static int sets_push(const vka_layout *lay, VkPipelineBindPoint bp, int any_pool
 }
 static void memu_bind_arena(void);
 typedef struct {
-    uint64_t sub, sh_key;
+    uint64_t sub, rp_id, sh_key;
     int pool, n_res;
     uint64_t s_tex, s_ssbo, s_push;
     vka_range ubo[16];
@@ -2095,7 +2095,7 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
     g_w.n = 0; g_bs_frame = vka_frame(); g_bs_fence = vka_fence_last();
     int any_pool = 0;
     uint64_t t1_ = g_prof ? cntvct() : 0;
-    int can_cache = (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) && !UB.q.n && !g_rtl_pass && !tex_peek_any() && !vka_rs_on() && !(V.fb_loop && R.on);
+    int can_cache = (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) && !UB.q.n && !g_rtl_pass && !tex_peek_any() && !vka_rs_on() && !R.dloop;
     for (int st = 0; st < VKA_NSTAGE; st++) {
         vka_shader *s = sh[st]; if (!s) continue;
         if (st == 1 && d->rast_discard) continue;   // no fragments: its stage's records are not read (the layout keeps them unwritten: partially bound is not needed for push descriptors)
@@ -2106,7 +2106,7 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
             int hit = -1;
             for (int ci = 0; ci < 4; ci++) {
                 st_desc_cache_t *sc = &g_st_dc[st][ci];
-                if (sc->sub == g_tbs_sub && sc->sh_key == s->key && sc->pool == g_wk.pool[st] && sc->n_res == n &&
+                if (sc->sub == g_tbs_sub && sc->rp_id == vka_n_rp && sc->sh_key == s->key && sc->pool == g_wk.pool[st] && sc->n_res == n &&
                     sc->s_tex == d->s_tex[st] && sc->s_ssbo == d->s_ssbo[st] &&
                     sc->s_push == d->s_push && sc->base_inst == d->b.base_instance && sc->samples == d->b.samples &&
                     !memcmp(sc->ubo, d->b.ubo[st], sizeof(sc->ubo))) {
@@ -2137,7 +2137,7 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
             if (written <= 64) {
                 uint32_t slot = (g_st_dc_rr[st]++) & 3;
                 st_desc_cache_t *sc = &g_st_dc[st][slot];
-                sc->sub = g_tbs_sub; sc->sh_key = s->key; sc->pool = g_wk.pool[st]; sc->n_res = n;
+                sc->sub = g_tbs_sub; sc->rp_id = vka_n_rp; sc->sh_key = s->key; sc->pool = g_wk.pool[st]; sc->n_res = n;
                 sc->s_tex = d->s_tex[st]; sc->s_ssbo = d->s_ssbo[st];
                 sc->s_push = d->s_push; sc->base_inst = d->b.base_instance; sc->samples = d->b.samples;
                 memcpy(sc->ubo, d->b.ubo[st], sizeof(sc->ubo));
