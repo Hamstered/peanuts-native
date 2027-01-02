@@ -1602,7 +1602,7 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
     uint32_t mk_pu = p_uni_u32 && !mk_u32 ? 0 : nb++; if (mk_pu) p_uni_u32 = mk_pu;
     uint32_t rta = nb++, st = nb++, pst = nb++, fbv = nb++, c0 = nb++, c1 = nb++, c5 = nb++, c31 = nb++, cmask = nb++;
     if (!put_n(o, w, 5)) FAIL("out of memory");
-    uint32_t cur = 0, cur_orig = 0, done[16]; int ndone = 0, in_fn = 0;
+    uint32_t cur = 0, cur_orig = 0, done[64]; int ndone = 0, in_fn = 0;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
         if (op == OpEntryPoint && w[1] >= 0x10400) {   // SPIR-V 1.4 on: every global variable the entry point uses is in its interface
@@ -1624,14 +1624,14 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
                             4u << 16 | OpConstant, t_u32, c5, 5, 4u << 16 | OpConstant, t_u32, c31, 31, 4u << 16 | OpConstant, t_u32, cmask, 0xFFFFFu};
             if (!put_n(o, x, sizeof x / 4)) FAIL("out of memory");
         }
-        if (op == OpFunction) in_fn = 1;
+        if (op == OpFunction) { in_fn = 1; ndone = 0; }
         else if (op == OpFunctionEnd) in_fn = 0;
         if (op == OpEntryPoint && i == last_ep && add_early) {   // (before 1.4: the mode after the last entry point)
             if (!put_n(o, in, len)) FAIL("out of memory");
             uint32_t x[] = {3u << 16 | OpExecutionMode, in[2], PF_EarlyFragmentTests}; if (!put_n(o, x, 3)) FAIL("out of memory");
             i += len; continue;
         }
-        if (op == OpLabel) { cur = cur_orig = in[1]; ndone = 0; if (!put_n(o, in, len)) FAIL("out of memory"); i += len; continue; }
+        if (op == OpLabel) { cur = cur_orig = in[1]; if (!put_n(o, in, len)) FAIL("out of memory"); i += len; continue; }
         if (op == OpPhi && last) {   // a parent block that was split ends in its last piece
             if (!put_n(o, in, 3)) FAIL("out of memory");
             for (uint32_t k = 3; k + 1 < len; k += 2) { uint32_t par = in[k + 1]; if (!put(o, in[k]) || !put(o, par < bound && last[par] ? last[par] : par)) FAIL("out of memory"); }
@@ -1641,7 +1641,7 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
             uint32_t x = in[4]; int seen = 0;
             for (int k = 0; k < ndone; k++) if (done[k] == x) seen = 1;
             if (!seen) {
-                if (ndone < 16) done[ndone++] = x;
+                if (ndone < 64) done[ndone++] = x;
                 (*sites)++;
                 int header = 0;
                 for (size_t j = i; j < nw;) { uint32_t oj = w[j] & 0xffff; if (oj == OpLoopMerge) header = 1; if (is_term(oj)) break; j += w[j] >> 16; }

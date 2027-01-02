@@ -1315,6 +1315,7 @@ static int drv_seg(const vka_dstate *d, int st, int bank, int pool, VkDescriptor
     // the push bank's slot, an all-zero push block matched it and the 0x100-byte span was bound with a 0xA00-byte range (other draws' scratch, or past the buffer)
     int bi_ = bank == 0 ? 0 : bank == 2 ? 1 : bank == DMSH_PUSH_BANK ? 2 : -1;
     if (g_drv_memo && bi_ >= 0 && st != 5 && sz <= DMSH_DRV_SIZE) {
+        if (c0 && bank == 0 && g_drv_stamp && g_dm[st][0].valid) { c0->buf = g_dm[st][0].s.buf; c0->off = g_dm[st][0].s.off; }
         static uint8_t tmp[DMSH_DRV_SIZE];
         typeof(g_dm[0][0]) *m = &g_dm[st][bi_];
         uint64_t key[3]; drv_key(d, st, bi_, pool, key);

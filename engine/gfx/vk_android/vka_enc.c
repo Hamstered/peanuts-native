@@ -18,6 +18,7 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <sys/resource.h>
 
 #define ENC_FNS(X) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) \
@@ -448,6 +449,7 @@ static inline uint64_t enc_cnt(void) { uint64_t v; __asm__ volatile("mrs %0, cnt
 static void *enc_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-enc"); vka_fp_host("vk-enc");
     vka_perf_thread(-8);   // the ADPF session and the replay thread's priority
+    setpriority(PRIO_PROCESS, 0, -8);
     atomic_store(&g_enc_tid, gettid());
     uint64_t t = 0, tpub = 0; unsigned samp = 0;
     for (;;) {

@@ -646,7 +646,6 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     }
     vka_gp_sub_begin(g_cb, g_frame);
     vka_enc_start(g_cb);
-    vka_barrier(g_cb);   // the host's writes to guest memory before this submission (made available by the submit), and earlier submissions' writes
     if (!cont) { uint64_t vka_enc_total(void); uint64_t tp0 = now_ns(); uint64_t enc0 = vka_enc_total(); vka_tex_prepare(g_cb, reserved ? reserved : vka_fence_last() + 1); g_t_prep += now_ns() - tp0;
                  if (vka_enc_total() != enc0) vka_barrier(g_cb); }   // barrier only if vka_tex_prepare actually recorded commands
     vka_draw_sub_begin(g_cb, k);
