@@ -2073,17 +2073,87 @@ static int sets_push(const vka_layout *lay, VkPipelineBindPoint bp, int any_pool
     return 1;
 }
 static void memu_bind_arena(void);
+typedef struct {
+    uint64_t sub, sh_key;
+    int pool, n_res;
+    uint64_t s_tex, s_ssbo, s_push;
+    vka_range ubo[16];
+    uint32_t base_inst, samples;
+    uint32_t count;
+    VkWriteDescriptorSet w[64];
+    VkDescriptorBufferInfo bi[64];
+    VkDescriptorImageInfo ii[64];
+    VkBufferView bv[64];
+    uint64_t ad[64];
+    uint8_t dim[64];
+} st_desc_cache_t;
+static st_desc_cache_t g_st_dc[VKA_NSTAGE][4];
+static uint32_t g_st_dc_rr[VKA_NSTAGE];
+
 static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, VkPipelineBindPoint bp, c0_at *c0) {
     uint64_t vka_frame(void);
     g_w.n = 0; g_bs_frame = vka_frame(); g_bs_fence = vka_fence_last();
     int any_pool = 0;
     uint64_t t1_ = g_prof ? cntvct() : 0;
+    int can_cache = (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) && !UB.q.n && !g_rtl_pass && !tex_peek_any() && !vka_rs_on() && !(V.fb_loop && R.on);
     for (int st = 0; st < VKA_NSTAGE; st++) {
         vka_shader *s = sh[st]; if (!s) continue;
         if (st == 1 && d->rast_discard) continue;   // no fragments: its stage's records are not read (the layout keeps them unwritten: partially bound is not needed for push descriptors)
         int n = g_wk.n[st];
         if (n < 0) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 16) VRED("shader %016llx: %s; skipped", (unsigned long long)s->key, g_wk.why[st]); return 0; }
         any_pool |= g_wk.pool[st] & VKA_POOL_READS;   // not the dynamic handle arrays' bit
+        if (can_cache && st < 5 && n > 0 && n <= 64 && g_w.n + (uint32_t)n <= VKA_DESC_MAX) {
+            int hit = -1;
+            for (int ci = 0; ci < 4; ci++) {
+                st_desc_cache_t *sc = &g_st_dc[st][ci];
+                if (sc->sub == g_tbs_sub && sc->sh_key == s->key && sc->pool == g_wk.pool[st] && sc->n_res == n &&
+                    sc->s_tex == d->s_tex[st] && sc->s_ssbo == d->s_ssbo[st] &&
+                    sc->s_push == d->s_push && sc->base_inst == d->b.base_instance && sc->samples == d->b.samples &&
+                    !memcmp(sc->ubo, d->b.ubo[st], sizeof(sc->ubo))) {
+                    hit = ci; break;
+                }
+            }
+            if (hit >= 0) {
+                st_desc_cache_t *sc = &g_st_dc[st][hit];
+                uint32_t base = g_w.n;
+                for (uint32_t j = 0; j < sc->count; j++) {
+                    uint32_t dst_idx = base + j;
+                    g_w.w[dst_idx] = sc->w[j];
+                    g_w.bi[dst_idx] = sc->bi[j];
+                    g_w.ii[dst_idx] = sc->ii[j];
+                    g_w.bv[dst_idx] = sc->bv[j];
+                    g_w.ad[dst_idx] = sc->ad[j];
+                    g_w.dim[dst_idx] = sc->dim[j];
+                    if (g_w.w[dst_idx].pBufferInfo) g_w.w[dst_idx].pBufferInfo = &g_w.bi[dst_idx];
+                    else if (g_w.w[dst_idx].pImageInfo) g_w.w[dst_idx].pImageInfo = &g_w.ii[dst_idx];
+                    else if (g_w.w[dst_idx].pTexelBufferView) g_w.w[dst_idx].pTexelBufferView = &g_w.bv[dst_idx];
+                }
+                g_w.n += sc->count;
+                continue;
+            }
+            uint32_t start_n = g_w.n;
+            if (!stage_writes(d, st, s, g_wk.r[st], n, g_wk.pool[st], NULL)) return 0;
+            uint32_t written = g_w.n - start_n;
+            if (written <= 64) {
+                uint32_t slot = (g_st_dc_rr[st]++) & 3;
+                st_desc_cache_t *sc = &g_st_dc[st][slot];
+                sc->sub = g_tbs_sub; sc->sh_key = s->key; sc->pool = g_wk.pool[st]; sc->n_res = n;
+                sc->s_tex = d->s_tex[st]; sc->s_ssbo = d->s_ssbo[st];
+                sc->s_push = d->s_push; sc->base_inst = d->b.base_instance; sc->samples = d->b.samples;
+                memcpy(sc->ubo, d->b.ubo[st], sizeof(sc->ubo));
+                sc->count = written;
+                for (uint32_t j = 0; j < written; j++) {
+                    uint32_t src_idx = start_n + j;
+                    sc->w[j] = g_w.w[src_idx];
+                    sc->bi[j] = g_w.bi[src_idx];
+                    sc->ii[j] = g_w.ii[src_idx];
+                    sc->bv[j] = g_w.bv[src_idx];
+                    sc->ad[j] = g_w.ad[src_idx];
+                    sc->dim[j] = g_w.dim[src_idx];
+                }
+            }
+            continue;
+        }
         if (!stage_writes(d, st, s, g_wk.r[st], n, g_wk.pool[st], st == 5 ? c0 : NULL)) return 0;
     }
     if (g_prof) g_ps[1] += cntvct() - t1_;
